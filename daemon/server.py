@@ -117,6 +117,7 @@ class Live:
     def __init__(self, sid: str, resume: str | None = None, title: str = "新会话"):
         self.sid = sid
         self.sdk_id = resume
+        self.seen_ids: set[str] = {resume} if resume else set()
         self.title = title
         self.events: list[dict] = []
         self.busy = False
@@ -162,7 +163,9 @@ class Live:
             cwd=str(WORKDIR), resume=self.sdk_id, include_partial_messages=True,
             can_use_tool=self.can_use_tool, permission_mode="default",
             system_prompt={"type": "preset", "preset": "claude_code"},
-            setting_sources=["user", "project"],
+            # 不加载 user/project 设置：否则 permissions.defaultMode=auto 等会绕过 App 审批（实测）。
+            # 中转凭据和模型名由 settings_env() 显式注入。
+            setting_sources=[], env=settings_env(),
             model=os.environ.get("CR_MODEL") or None)
         self.client = sdk.ClaudeSDKClient(options=opts)
         await self.client.connect()
@@ -207,6 +210,7 @@ class Live:
         elif isinstance(m, sdk.SystemMessage):
             if m.subtype == "init":
                 self.sdk_id = m.data.get("session_id", self.sdk_id)
+                self.seen_ids.add(self.sdk_id)
                 await self.emit({"type": "system", "text": f"模型 {m.data.get('model')} · 目录 {m.data.get('cwd')}"})
         elif isinstance(m, sdk.AssistantMessage):
             if m.parent_tool_use_id:
@@ -227,13 +231,17 @@ class Live:
                                      "text": clip(result_text(b.content)), "error": bool(b.is_error)})
         elif isinstance(m, sdk.ResultMessage):
             self.sdk_id = m.session_id or self.sdk_id
-            self.cost += m.total_cost_usd or 0.0
+            self.seen_ids.add(self.sdk_id)
+            # total_cost_usd 是 CLI 进程内的累计值（实测每回合递增），不能再累加
+            self.cost = max(self.cost, m.total_cost_usd or 0.0)
             u = m.usage or {}
             self.tokens["input"] += u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
             self.tokens["output"] += u.get("output_tokens", 0)
             self.tokens["cache_read"] += u.get("cache_read_input_tokens", 0)
+            turn_cost = (m.total_cost_usd or 0.0) - getattr(self, "_last_total", 0.0)
+            self._last_total = m.total_cost_usd or 0.0
             await self.emit({"type": "result", "error": m.is_error, "turns": m.num_turns,
-                             "cost": m.total_cost_usd, "duration_ms": m.duration_ms,
+                             "cost": round(max(turn_cost, 0.0), 6), "duration_ms": m.duration_ms,
                              "text": clip(m.result or "", 500) if m.is_error else ""})
 
     async def interrupt(self):
@@ -311,10 +319,11 @@ def history_events(sdk_id: str, sid: str) -> list[dict]:
 
 def session_list():
     rows = {v.sdk_id or v.sid: v.summary() for v in lives.values()}
+    seen = set().union(*(v.seen_ids for v in lives.values())) if lives else set()
     if not FAKE:
         try:
             for s in sdk.list_sessions(directory=str(WORKDIR), limit=50):
-                if s.session_id in rows:
+                if s.session_id in rows or s.session_id in seen:
                     continue
                 rows[s.session_id] = {"sid": s.session_id, "sdk_id": s.session_id, "live": False, "busy": False,
                                       "title": s.custom_title or s.summary or (s.first_prompt or "")[:40] or "会话",
@@ -328,11 +337,36 @@ def get_live(sid: str) -> Live:
     if sid in lives:
         return lives[sid]
     for v in lives.values():
-        if v.sdk_id == sid:
+        if v.sdk_id == sid or sid in v.seen_ids:
             return v
     v = Live(sid, resume=None if FAKE else sid, title="恢复的会话")
     lives[sid] = v
     return v
+
+
+def settings_env() -> dict:
+    """读 ~/.claude/settings.json 的 env（中转站 BASE_URL/AUTH_TOKEN、模型名等），显式传给 SDK 子进程。
+    实测只靠 setting_sources 时子进程报 Not logged in，所以这里直接注入。环境变量优先于文件。"""
+    try:
+        env = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8")).get("env") or {}
+    except Exception:
+        env = {}
+    env = {k: str(v) for k, v in env.items()}
+    env.update({k: v for k, v in os.environ.items() if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "API_TIMEOUT"))})
+    return env
+
+
+def has_credentials() -> bool:
+    """环境变量或 ~/.claude/settings.json 的 env 里有 API key / 中转站 token 之一即可。
+    SDK 启动的 claude 会读取 settings.json（setting_sources 含 user），所以中转配置写在那里就生效。"""
+    keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+    if any(os.environ.get(k) for k in keys):
+        return True
+    try:
+        env = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8")).get("env") or {}
+        return any(env.get(k) for k in keys)
+    except Exception:
+        return False
 
 
 @app.get("/health")
@@ -391,6 +425,7 @@ if __name__ == "__main__":
     import uvicorn
     if not TOKEN:
         raise SystemExit("请先设置环境变量 CR_TOKEN（App 连接用的访问令牌）")
-    if not FAKE and not os.environ.get("ANTHROPIC_API_KEY"):
-        raise SystemExit("请先设置 ANTHROPIC_API_KEY，或用 CR_FAKE=1 假模式测试")
+    if not FAKE and not has_credentials():
+        raise SystemExit("没找到 API 凭据：设置 ANTHROPIC_API_KEY，或在 ~/.claude/settings.json 的 env 里配置"
+                         " ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN（中转站），或用 CR_FAKE=1 假模式测试")
     uvicorn.run(app, host=os.environ.get("CR_HOST", "0.0.0.0"), port=int(os.environ.get("CR_PORT", "8765")))

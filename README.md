@@ -1,6 +1,6 @@
 # Claude Remote
 
-Claude 在游戏本上运行（用你的 API key），iPad App 实时看输出、发自然语言指令、批准命令。
+Claude 在游戏本上运行（走你的 API 中转站），iPad App 实时看输出、发自然语言指令、批准命令。
 
 ```
 iPad App ──WebSocket(Tailscale)──▶ 游戏本 daemon（Claude Agent SDK，工具在本机执行）
@@ -18,18 +18,21 @@ python -m venv .venv
 .venv\Scripts\pip install claude-agent-sdk==0.2.190 fastapi "uvicorn[standard]" psutil
 ```
 
-4. 设环境变量（只设一次，`setx` 后重开 PowerShell）：
+4. API 凭据（中转站）：把 Mac 上 `~/.claude/settings.json` 里的 `env` 段（`ANTHROPIC_BASE_URL`、
+   `ANTHROPIC_AUTH_TOKEN`、各 `ANTHROPIC_DEFAULT_*_MODEL` 等）原样复制到游戏本的
+   `C:\Users\<你>\.claude\settings.json`。daemon 会读取它并注入给 Claude；不必另设 `ANTHROPIC_API_KEY`。
+   注意：daemon 不加载该文件里的 `permissions`（否则 `defaultMode: auto` 会绕过 App 审批）。
+5. 设环境变量（只设一次，`setx` 后重开 PowerShell）：
 
 ```
-setx ANTHROPIC_API_KEY "你的key"
 setx CR_TOKEN "自己编一串长随机字符"
 setx CR_WORKDIR "D:\work"
 setx CR_SHUTDOWN_ON_UNPLUG "1"
 ```
 
-5. 先用假模式试（不花钱）：`$env:CR_FAKE="1"; .venv\Scripts\python daemon\server.py`
-6. 正式运行：`.venv\Scripts\python daemon\server.py`
-7. 开机自启：任务计划程序 → 创建任务 → 触发器"登录时" → 操作运行
+6. 先用假模式试（不花钱）：`$env:CR_FAKE="1"; .venv\Scripts\python daemon\server.py`
+7. 正式运行：`.venv\Scripts\python daemon\server.py`
+8. 开机自启：任务计划程序 → 创建任务 → 触发器"登录时" → 操作运行
    `D:\claude-remote\.venv\Scripts\pythonw.exe`，参数 `daemon\server.py`，起始于 `D:\claude-remote`。
    再在"设置 → 帐户 → 登录选项"里让 Windows 自动登录，或改用"无论用户是否登录都运行"。
 
