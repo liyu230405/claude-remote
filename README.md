@@ -1,0 +1,59 @@
+# Claude Remote
+
+Claude 在游戏本上运行（用你的 API key），iPad App 实时看输出、发自然语言指令、批准命令。
+
+```
+iPad App ──WebSocket(Tailscale)──▶ 游戏本 daemon（Claude Agent SDK，工具在本机执行）
+```
+
+## 1. 游戏本（Windows）
+
+1. 装 Python 3.11+、Node.js、Claude Code（`npm i -g @anthropic-ai/claude-code`），装 Tailscale 并登录。
+2. 把本目录的 `daemon/` 拷到游戏本，例如 `D:\claude-remote\daemon`。
+3. 在 PowerShell 里：
+
+```
+cd D:\claude-remote
+python -m venv .venv
+.venv\Scripts\pip install claude-agent-sdk==0.2.190 fastapi "uvicorn[standard]" psutil
+```
+
+4. 设环境变量（只设一次，`setx` 后重开 PowerShell）：
+
+```
+setx ANTHROPIC_API_KEY "你的key"
+setx CR_TOKEN "自己编一串长随机字符"
+setx CR_WORKDIR "D:\work"
+setx CR_SHUTDOWN_ON_UNPLUG "1"
+```
+
+5. 先用假模式试（不花钱）：`$env:CR_FAKE="1"; .venv\Scripts\python daemon\server.py`
+6. 正式运行：`.venv\Scripts\python daemon\server.py`
+7. 开机自启：任务计划程序 → 创建任务 → 触发器"登录时" → 操作运行
+   `D:\claude-remote\.venv\Scripts\pythonw.exe`，参数 `daemon\server.py`，起始于 `D:\claude-remote`。
+   再在"设置 → 帐户 → 登录选项"里让 Windows 自动登录，或改用"无论用户是否登录都运行"。
+
+Windows 防火墙首次运行会弹窗，只勾"专用网络"。
+
+## 2. iPad（免费 Apple ID）
+
+1. iPad 装 Tailscale 并登录同一账号。
+2. Mac 上：`cd ios && xcodegen generate && open ClaudeRemote.xcodeproj`
+3. Xcode → Signing & Capabilities → Team 选你的 Apple ID（Personal Team）；Bundle ID 若冲突改成别的。
+4. iPad 用线连 Mac，iPad 上 设置 → 隐私与安全性 → 开发者模式 打开。选 iPad 为目标，⌘R。
+5. iPad 上 设置 → 通用 → VPN 与设备管理 → 信任你的开发者证书。
+6. 打开 App → 齿轮：地址填游戏本的 Tailscale IP + `:8765`，令牌填 `CR_TOKEN`。
+
+免费签名 7 天过期，到期后连 Mac 重新 ⌘R 一次即可，App 内设置会保留。
+
+## 行为
+
+- 只读工具（Read/Glob/Grep）自动放行；Bash、写文件等每次弹窗批准。
+- 会话保存在游戏本磁盘上，断电重启后在列表里点开即可续聊（Agent SDK resume）。
+- 拔电 60 秒（`CR_SHUTDOWN_ON_UNPLUG=1`）：中断所有会话并关机。
+- 每个回合显示 API 费用（来自 SDK 返回的 `total_cost_usd`）；看 App 本身不消耗 API。
+
+## 测试
+
+- `daemon/test_protocol.py`：鉴权、流式、审批允许/拒绝、重连回放。假模式下运行：
+  `CR_FAKE=1 CR_TOKEN=t123 python daemon/server.py`，另开窗口 `python daemon/test_protocol.py`。

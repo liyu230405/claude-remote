@@ -1,0 +1,27 @@
+name: ClaudeRemote
+options:
+  bundleIdPrefix: com.liyu.clauderemote
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  ClaudeRemote:
+    type: application
+    platform: iOS
+    sources: [ClaudeRemote]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.liyu.clauderemote.app
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Claude Remote
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 连接游戏本上的 Claude daemon
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: ClaudeRemote/Info.plist
+      properties:
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true

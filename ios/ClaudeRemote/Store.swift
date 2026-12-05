@@ -1,0 +1,212 @@
+import Foundation
+import SwiftUI
+
+struct Session: Identifiable, Hashable {
+    var id: String
+    var title: String
+    var busy: Bool
+    var live: Bool
+    var cost: Double?
+}
+
+struct Event: Identifiable {
+    let id = UUID()
+    var type: String
+    var text: String = ""
+    var tool: String = ""
+    var input: String = ""
+    var toolId: String = ""
+    var isError: Bool = false
+    var cost: Double?
+}
+
+struct PermissionReq: Identifiable {
+    var id: String
+    var sid: String
+    var tool: String
+    var input: String
+}
+
+struct MachineStatus {
+    var host = ""
+    var cpu = 0.0
+    var ram = 0.0
+    var plugged: Bool?
+    var battery: Int?
+    var gpu: String?
+    var fake = false
+}
+
+@MainActor
+final class Store: ObservableObject {
+    @AppStorage("host") var host = "100.x.y.z:8765"
+    @AppStorage("token") var token = ""
+
+    @Published var connected = false
+    @Published var lastError = ""
+    @Published var sessions: [Session] = []
+    @Published var events: [String: [Event]] = [:]
+    @Published var streaming: [String: String] = [:]
+    @Published var permissions: [PermissionReq] = []
+    @Published var status = MachineStatus()
+    @Published var selected: String?
+
+    private var task: URLSessionWebSocketTask?
+    private var reconnectWork: Task<Void, Never>?
+    private var wantConnected = false
+
+    func connect() {
+        wantConnected = true
+        task?.cancel(with: .goingAway, reason: nil)
+        let q = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        guard let url = URL(string: "ws://\(host)/ws?token=\(q)") else {
+            lastError = "地址格式不对"; return
+        }
+        let t = URLSession.shared.webSocketTask(with: url)
+        task = t
+        t.resume()
+        receive(t)
+        send(["type": "ping"])
+    }
+
+    func disconnect() {
+        wantConnected = false
+        task?.cancel(with: .goingAway, reason: nil)
+        connected = false
+    }
+
+    private func scheduleReconnect() {
+        guard wantConnected else { return }
+        reconnectWork?.cancel()
+        reconnectWork = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run { self?.connect() }
+        }
+    }
+
+    private func receive(_ t: URLSessionWebSocketTask) {
+        t.receive { [weak self] result in
+            Task { @MainActor in
+                guard let self, t === self.task else { return }
+                switch result {
+                case .failure(let e):
+                    self.connected = false
+                    self.lastError = "连接断开：\(e.localizedDescription)"
+                    self.scheduleReconnect()
+                case .success(let msg):
+                    self.connected = true
+                    self.lastError = ""
+                    if case .string(let s) = msg,
+                       let d = s.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        self.handle(obj)
+                    }
+                    self.receive(t)
+                }
+            }
+        }
+    }
+
+    func send(_ obj: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: d, encoding: .utf8) else { return }
+        task?.send(.string(s)) { _ in }
+    }
+    // MARK: - 用户操作
+
+    func newSession() { send(["type": "new_session"]) }
+
+    func open(_ sid: String) {
+        selected = sid
+        send(["type": "open", "sid": sid])
+    }
+
+    func sendText(_ text: String) {
+        guard let sid = selected, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        send(["type": "send", "sid": sid, "text": text])
+    }
+
+    func answer(_ p: PermissionReq, allow: Bool) {
+        send(["type": "permission", "id": p.id, "allow": allow])
+        permissions.removeAll { $0.id == p.id }
+    }
+
+    func interrupt() {
+        if let sid = selected { send(["type": "interrupt", "sid": sid]) }
+    }
+
+    // MARK: - 服务端消息
+
+    private func str(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let v, let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) { return s }
+        return ""
+    }
+
+    private func toSession(_ o: [String: Any]) -> Session? {
+        guard let sid = o["sid"] as? String else { return nil }
+        return Session(id: sid, title: (o["title"] as? String) ?? "会话", busy: (o["busy"] as? Bool) ?? false,
+                       live: (o["live"] as? Bool) ?? false, cost: o["cost"] as? Double)
+    }
+
+    private func toEvent(_ o: [String: Any]) -> Event {
+        Event(type: (o["type"] as? String) ?? "", text: str(o["text"]), tool: str(o["tool"]),
+              input: str(o["input"]), toolId: str(o["id"]), isError: (o["error"] as? Bool) ?? false,
+              cost: o["cost"] as? Double)
+    }
+
+    private func upsert(_ s: Session) {
+        if let i = sessions.firstIndex(where: { $0.id == s.id }) { sessions[i] = s } else { sessions.insert(s, at: 0) }
+    }
+
+    private func addPermission(_ o: [String: Any]) {
+        guard let id = o["id"] as? String, !permissions.contains(where: { $0.id == id }) else { return }
+        permissions.append(PermissionReq(id: id, sid: str(o["sid"]), tool: str(o["tool"]), input: str(o["input"])))
+    }
+
+    private func handle(_ o: [String: Any]) {
+        let type = (o["type"] as? String) ?? ""
+        let sid = o["sid"] as? String
+        switch type {
+        case "hello":
+            sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
+            permissions = []
+            ((o["pending"] as? [[String: Any]]) ?? []).forEach(addPermission)
+            if let s = selected { open(s) }
+        case "sessions":
+            sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
+        case "session_update":
+            if let s = toSession(o) { upsert(s) }
+        case "session_created":
+            if let sid { open(sid) }
+        case "history":
+            if let sid {
+                events[sid] = ((o["events"] as? [[String: Any]]) ?? []).map(toEvent)
+                streaming[sid] = nil
+            }
+        case "status":
+            var g: String?
+            if let gpu = o["gpu"] as? [String: Any] {
+                g = "\(str(gpu["name"])) · \(gpu["util"] ?? 0)% · \(gpu["mem_used"] ?? 0)/\(gpu["mem_total"] ?? 0) MiB · \(gpu["temp"] ?? 0)°C"
+            }
+            status = MachineStatus(host: str(o["host"]), cpu: (o["cpu"] as? Double) ?? 0, ram: (o["ram"] as? Double) ?? 0,
+                                   plugged: o["plugged"] as? Bool, battery: o["battery"] as? Int, gpu: g,
+                                   fake: (o["fake"] as? Bool) ?? false)
+        case "text_delta":
+            if let sid { streaming[sid, default: ""] += str(o["text"]) }
+        case "permission_request":
+            addPermission(o)
+        case "permission_resolved":
+            permissions.removeAll { $0.id == str(o["id"]) }
+        case "pong":
+            break
+        default:
+            guard let sid else {
+                if type == "notice" { lastError = str(o["text"]) }
+                return
+            }
+            if type == "assistant_text" || type == "turn_end" { streaming[sid] = nil }
+            if type != "turn_end" { events[sid, default: []].append(toEvent(o)) }
+        }
+    }
+}
