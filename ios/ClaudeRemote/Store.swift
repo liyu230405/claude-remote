@@ -37,10 +37,53 @@ struct MachineStatus {
     var fake = false
 }
 
+struct HostConfig: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var name: String
+    var address: String
+    var token: String
+}
+
 @MainActor
 final class Store: ObservableObject {
-    @AppStorage("host") var host = "100.x.y.z:8765"
-    @AppStorage("token") var token = ""
+    @Published var hosts: [HostConfig] = [] { didSet { saveHosts() } }
+    @Published var activeHostID: UUID? { didSet { UserDefaults.standard.set(activeHostID?.uuidString, forKey: "activeHost") } }
+
+    // 注意：UUID 用 uuidString（大写）比较；activeHostID 为空时才回退到第一台
+    var activeHost: HostConfig? {
+        if let a = activeHostID, let h = hosts.first(where: { $0.id == a }) { return h }
+        return hosts.first
+    }
+    var host: String { activeHost?.address ?? "" }
+    var token: String { activeHost?.token ?? "" }
+
+    init() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "hosts"), let h = try? JSONDecoder().decode([HostConfig].self, from: data) {
+            hosts = h
+        } else if let a = d.string(forKey: "host"), let t = d.string(forKey: "token"), !t.isEmpty {
+            hosts = [HostConfig(name: "Mac", address: a, token: t)]  // 迁移旧版单主机设置
+        }
+        if let s = d.string(forKey: "activeHost"), let u = UUID(uuidString: s), hosts.contains(where: { $0.id == u }) {
+            activeHostID = u
+        } else {
+            activeHostID = hosts.first?.id
+        }
+    }
+
+    private func saveHosts() {
+        if let data = try? JSONEncoder().encode(hosts) { UserDefaults.standard.set(data, forKey: "hosts") }
+    }
+
+    /// 切换到另一台主机：清空当前视图，断开旧连接，连新的。
+    func switchTo(_ id: UUID) {
+        guard id != activeHostID || !connected else { return }
+        disconnect()
+        activeHostID = id
+        sessions = []; events = [:]; streaming = [:]; permissions = []
+        status = MachineStatus(); selected = nil; lastError = ""
+        connect()
+    }
 
     @Published var connected = false
     @Published var lastError = ""
@@ -56,7 +99,9 @@ final class Store: ObservableObject {
     private var wantConnected = false
 
     func connect() {
+        guard activeHost != nil else { lastError = "先在设置里添加一台主机"; return }
         wantConnected = true
+        reconnectWork?.cancel()
         task?.cancel(with: .goingAway, reason: nil)
         let q = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         guard let url = URL(string: "ws://\(host)/ws?token=\(q)") else {
@@ -71,7 +116,9 @@ final class Store: ObservableObject {
 
     func disconnect() {
         wantConnected = false
+        reconnectWork?.cancel()
         task?.cancel(with: .goingAway, reason: nil)
+        task = nil
         connected = false
     }
 

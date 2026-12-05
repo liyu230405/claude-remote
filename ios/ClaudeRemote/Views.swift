@@ -68,6 +68,13 @@ struct StatusCard: View {
     @EnvironmentObject var store: Store
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if store.hosts.count > 1 {
+                Picker("主机", selection: Binding(get: { store.activeHost?.id }, set: { if let id = $0 { store.switchTo(id) } })) {
+                    ForEach(store.hosts) { h in Text(h.name).tag(Optional(h.id)) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.bottom, 4)
+            }
             HStack {
                 Circle().fill(store.connected ? .green : .red).frame(width: 8, height: 8)
                 Text(store.connected ? (store.status.host.isEmpty ? "已连接" : store.status.host) : "未连接")
@@ -223,26 +230,87 @@ struct PermissionSheet: View {
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
+    @State private var editing: HostConfig?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("游戏本地址（Tailscale IP:端口）") {
-                    TextField("100.x.x.x:8765", text: $store.host)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                }
-                Section("访问令牌（daemon 的 CR_TOKEN）") {
-                    SecureField("令牌", text: $store.token)
+                Section {
+                    ForEach(store.hosts) { h in
+                        HStack {
+                            Image(systemName: h.id == store.activeHost?.id ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(h.id == store.activeHost?.id ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading) {
+                                Text(h.name)
+                                Text(h.address).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("编辑") { editing = h }.buttonStyle(.borderless)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.switchTo(h.id); dismiss() }
+                    }
+                    .onDelete { idx in
+                        let removed = idx.map { store.hosts[$0].id }
+                        store.hosts.remove(atOffsets: idx)
+                        if let a = store.activeHostID, removed.contains(a) {
+                            store.disconnect(); store.activeHostID = store.hosts.first?.id
+                        }
+                    }
+                    Button { editing = HostConfig(name: "", address: "", token: "") } label: {
+                        Label("添加主机", systemImage: "plus")
+                    }
+                } header: {
+                    Text("主机（点一下切换）")
+                } footer: {
+                    Text("地址填 Tailscale IP:端口，例如 100.x.y.z:8765；令牌是那台机器 daemon 的 CR_TOKEN。")
                 }
                 Section {
-                    Button("连接") { store.connect(); dismiss() }
-                        .disabled(store.token.isEmpty || store.host.isEmpty)
-                    if store.connected { Button("断开", role: .destructive) { store.disconnect() } }
+                    if store.connected {
+                        Button("断开", role: .destructive) { store.disconnect() }
+                    } else {
+                        Button("重新连接") { store.connect(); dismiss() }.disabled(store.activeHost == nil)
+                    }
                 }
                 if !store.lastError.isEmpty { Section { Text(store.lastError).foregroundStyle(.red) } }
             }
             .navigationTitle("设置")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .sheet(item: $editing) { h in HostEditor(host: h) }
+        }
+    }
+}
+
+struct HostEditor: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    @State var host: HostConfig
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("名称（如 游戏本 / Mac）", text: $host.name)
+                TextField("100.x.x.x:8765", text: $host.address)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                SecureField("访问令牌", text: $host.token)
+            }
+            .navigationTitle(store.hosts.contains { $0.id == host.id } ? "编辑主机" : "添加主机")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let isActive = host.id == store.activeHost?.id
+                        if let i = store.hosts.firstIndex(where: { $0.id == host.id }) {
+                            store.hosts[i] = host
+                        } else {
+                            store.hosts.append(host)
+                        }
+                        if store.activeHostID == nil || isActive { store.switchTo(host.id) }
+                        dismiss()
+                    }
+                    .disabled(host.name.isEmpty || host.address.isEmpty || host.token.isEmpty)
+                }
+            }
         }
     }
 }
