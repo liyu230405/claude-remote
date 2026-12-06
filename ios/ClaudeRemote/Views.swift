@@ -199,39 +199,47 @@ struct ChatView: View {
     }
 }
 
+/// 模式 / 模型 / effort 三个菜单，样式参照 Claude Code：选中项打勾，带说明。
+/// 用 Button 而不是 Picker：Picker 放在 toolbar 的 Menu 里时，在 iPad 上点了不回写（实测问题）。
 struct OptionsMenu: View {
     @EnvironmentObject var store: Store
-    @State private var mode: String = "auto"
-    @State private var model: String = "sonnet"
 
     var body: some View {
-        let s = store.current
-        return Group {
-            Menu {
-                Picker("模式", selection: $mode) {
-                    ForEach(store.modes) { m in Text(m.label).tag(m.id) }
+        Menu {
+            Section("Mode") {
+                ForEach(store.modes) { m in
+                    Button { store.setMode(m.id) } label: {
+                        if m.id == store.currentMode { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
+                        Text(m.desc)
+                    }
+                    .accessibilityIdentifier("mode-\(m.id)")
                 }
-                .onChange(of: mode) { _, new in store.setMode(new) }
-            } label: {
-                Label(store.modeLabel(mode), systemImage: "bolt").labelStyle(.titleAndIcon)
             }
-            Menu {
-                Picker("模型", selection: $model) {
-                    ForEach(store.models, id: \.self) { Text($0).tag($0) }
+        } label: {
+            Label(store.modeLabel(store.currentMode), systemImage: "bolt.shield").labelStyle(.titleAndIcon)
+        }
+        .accessibilityIdentifier("modeMenu")
+        Menu {
+            Section("Model") {
+                ForEach(store.models, id: \.self) { m in
+                    Button { store.setModel(m) } label: {
+                        if m == store.currentModel { Label(m, systemImage: "checkmark") } else { Text(m) }
+                    }
+                    .accessibilityIdentifier("model-\(m)")
                 }
-                .onChange(of: model) { _, new in store.setModel(new) }
-            } label: {
-                Label(model, systemImage: "cpu").labelStyle(.titleAndIcon)
             }
+            Section("Effort") {
+                ForEach(store.efforts, id: \.self) { e in
+                    Button { store.setEffort(e) } label: {
+                        if e == store.currentEffort { Label(e, systemImage: "checkmark") } else { Text(e) }
+                    }
+                    .accessibilityIdentifier("effort-\(e)")
+                }
+            }
+        } label: {
+            Label("\(store.currentModel) · \(store.currentEffort)", systemImage: "cpu").labelStyle(.titleAndIcon)
         }
-        .onAppear {
-            if let m = s?.mode { mode = m }
-            if let o = s?.model { model = o }
-        }
-        .onChange(of: s?.id) { _, _ in
-            if let m = s?.mode { mode = m }
-            if let o = s?.model { model = o }
-        }
+        .accessibilityIdentifier("modelMenu")
     }
 }
 

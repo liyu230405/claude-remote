@@ -25,3 +25,22 @@ targets:
       properties:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+  ClaudeRemoteUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [ClaudeRemoteUITests]
+    dependencies:
+      - target: ClaudeRemote
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.liyu.clauderemote.uitests
+        TEST_TARGET_NAME: ClaudeRemote
+schemes:
+  ClaudeRemote:
+    build:
+      targets:
+        ClaudeRemote: all
+        ClaudeRemoteUITests: [test]
+    test:
+      targets: [ClaudeRemoteUITests]

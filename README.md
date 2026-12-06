@@ -60,3 +60,7 @@ Windows 防火墙首次运行会弹窗，只勾"专用网络"。
 
 - `daemon/test_protocol.py`：鉴权、流式、审批允许/拒绝、重连回放。假模式下运行：
   `CR_FAKE=1 CR_TOKEN=t123 python daemon/server.py`，另开窗口 `python daemon/test_protocol.py`。
+
+## 测试（每次加功能后都跑）
+
+- `ios/run_ui_tests.sh`：全新模拟器 + 本机只读测试 daemon，真的点开历史会话、切模式/模型/effort。不发消息，不花钱。

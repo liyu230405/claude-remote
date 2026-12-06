@@ -10,6 +10,7 @@ struct Session: Identifiable, Hashable {
     var cwd: String?
     var mode: String?
     var model: String?
+    var effort: String?
     var lastModified: Date?
 
     /// 目录名最后一段，用于在列表里分组/提示
@@ -22,6 +23,7 @@ struct Session: Identifiable, Hashable {
 struct ModeOption: Identifiable, Hashable {
     var id: String
     var label: String
+    var desc: String = ""
 }
 
 struct Event: Identifiable {
@@ -74,6 +76,11 @@ final class Store: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
+        if let t = ProcessInfo.processInfo.environment["CR_TEST_HOST"], case let parts = t.split(separator: "|"), parts.count == 2 {
+            hosts = [HostConfig(name: "测试", address: String(parts[0]), token: String(parts[1]))]
+            activeHostID = hosts.first?.id
+            return
+        }
         // 迁移旧版单主机设置
         if let data = d.data(forKey: "hosts"), let h = try? JSONDecoder().decode([HostConfig].self, from: data) {
             hosts = h
@@ -114,6 +121,8 @@ final class Store: ObservableObject {
     @Published var models: [String] = []
     @Published var defaultMode = "auto"
     @Published var defaultModel = "sonnet"
+    @Published var efforts: [String] = []
+    @Published var defaultEffort = "high"
     @Published var loadingHistory = false
 
     var current: Session? { sessions.first { $0.id == selected } }
@@ -185,7 +194,9 @@ final class Store: ObservableObject {
     }
     // MARK: - 用户操作
 
-    func newSession() { send(["type": "new_session", "mode": defaultMode, "model": defaultModel]) }
+    func newSession() {
+        send(["type": "new_session", "mode": defaultMode, "model": defaultModel, "effort": defaultEffort])
+    }
 
     func refreshSessions() { send(["type": "list_sessions"]) }
 
@@ -204,6 +215,16 @@ final class Store: ObservableObject {
         guard let sid = selected else { return }
         send(["type": "set_options", "sid": sid, "model": model])
     }
+
+    func setEffort(_ effort: String) {
+        guard let sid = selected else { return }
+        send(["type": "set_options", "sid": sid, "effort": effort])
+    }
+
+    /// 历史会话还没加载进 daemon 时没有 mode/model/effort，用默认值显示
+    var currentMode: String { current?.mode ?? defaultMode }
+    var currentModel: String { current?.model ?? defaultModel }
+    var currentEffort: String { current?.effort ?? defaultEffort }
 
     func modeLabel(_ id: String?) -> String {
         modes.first { $0.id == id }?.label ?? (id ?? "")
@@ -238,6 +259,7 @@ final class Store: ObservableObject {
         return Session(id: sid, title: (o["title"] as? String) ?? "会话", busy: (o["busy"] as? Bool) ?? false,
                        live: (o["live"] as? Bool) ?? false, cost: o["cost"] as? Double,
                        cwd: o["cwd"] as? String, mode: o["mode"] as? String, model: o["model"] as? String,
+                       effort: o["effort"] as? String,
                        lastModified: date)
     }
 
@@ -268,11 +290,13 @@ final class Store: ObservableObject {
             sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
             modes = ((o["modes"] as? [[String: Any]]) ?? []).compactMap {
                 guard let id = $0["id"] as? String else { return nil }
-                return ModeOption(id: id, label: ($0["label"] as? String) ?? id)
+                return ModeOption(id: id, label: ($0["label"] as? String) ?? id, desc: ($0["desc"] as? String) ?? "")
             }
             models = (o["models"] as? [String]) ?? []
             defaultMode = (o["default_mode"] as? String) ?? "auto"
             defaultModel = (o["default_model"] as? String) ?? models.first ?? "sonnet"
+            efforts = (o["efforts"] as? [String]) ?? []
+            defaultEffort = (o["default_effort"] as? String) ?? "high"
             permissions = []
             ((o["pending"] as? [[String: Any]]) ?? []).forEach(addPermission)
             if let s = selected { open(s) }

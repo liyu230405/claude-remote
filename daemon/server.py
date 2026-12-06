@@ -37,13 +37,16 @@ MAX_TEXT = 4000
 
 # App 里可选的模式。auto 是本项目自己的规则（不是 SDK 的分类器模式，中转站未必支持）：
 # 编辑文件和普通命令直接执行，只有下面 DANGER 匹配到的命令才弹窗。
+# 名称与 Claude Code 菜单一致：(名称, 说明)
 MODES = {
-    "auto": "自动（仅危险命令询问）",
-    "default": "每步询问",
-    "acceptEdits": "自动改文件，命令询问",
-    "plan": "只规划不执行",
-    "bypass": "全部放行",
+    "auto": ("Auto", "Claude 自行处理权限，仅危险命令询问"),
+    "default": ("Manual", "改动前总是询问"),
+    "acceptEdits": ("Accept edits", "自动接受文件编辑"),
+    "plan": ("Plan", "先出计划，不做改动"),
+    "bypass": ("Bypass permissions", "全部放行"),
 }
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+DEFAULT_EFFORT = os.environ.get("CR_DEFAULT_EFFORT", "high")
 _SDK_MODE = {"auto": "acceptEdits", "default": "default", "acceptEdits": "acceptEdits",
              "plan": "plan", "bypass": "bypassPermissions"}
 DEFAULT_MODE = os.environ.get("CR_DEFAULT_MODE", "auto")
@@ -172,7 +175,8 @@ class Live:
     """一个正在内存里的会话：持有 SDK 客户端、事件日志（供重连回放）、忙闲状态。"""
 
     def __init__(self, sid: str, resume: str | None = None, title: str = "新会话",
-                 cwd: str | None = None, mode: str | None = None, model: str | None = None):
+                 cwd: str | None = None, mode: str | None = None, model: str | None = None,
+                 effort: str | None = None):
         self.sid = sid
         self.sdk_id = resume
         self.seen_ids: set[str] = {resume} if resume else set()
@@ -181,6 +185,7 @@ class Live:
         self.cwd = cwd if cwd and Path(cwd).is_dir() else str(WORKDIR)
         self.mode = mode if mode in MODES else DEFAULT_MODE
         self.model = model if model in MODELS else DEFAULT_MODEL
+        self.effort = effort if effort in EFFORTS else DEFAULT_EFFORT
         self.events: list[dict] = []
         self.busy = False
         self.client: sdk.ClaudeSDKClient | None = None
@@ -197,10 +202,15 @@ class Live:
     def summary(self):
         return {"sid": self.sid, "sdk_id": self.sdk_id, "title": self.title, "busy": self.busy,
                 "cost": round(self.cost, 4), "tokens": self.tokens, "live": True,
-                "cwd": self.cwd, "mode": self.mode, "model": self.model, "last_modified": time.time() * 1000}
+                "cwd": self.cwd, "mode": self.mode, "model": self.model, "effort": self.effort, "last_modified": time.time() * 1000}
 
-    async def set_options(self, mode: str | None, model: str | None):
-        """切换模式/模型：空闲时立即生效；回合进行中也可调用，SDK 从下一步起生效。"""
+    async def set_options(self, mode: str | None, model: str | None, effort: str | None = None):
+        """切换模式/模型/effort。模式和模型对运行中的客户端即时生效；
+        effort 只能在启动时设置，所以空闲时断开客户端，下一条消息用 resume 重新连接（会话不丢）。"""
+        if effort and effort in EFFORTS and effort != self.effort:
+            self.effort = effort
+            if self.client and not self.busy:
+                await self.close_client()
         if mode and mode in MODES and mode != self.mode:
             self.mode = mode
             if self.client:
@@ -209,7 +219,7 @@ class Live:
             self.model = model
             if self.client:
                 await self.client.set_model(MODELS[model])
-        await self.emit({"type": "system", "text": f"模式 {MODES[self.mode]} · 模型 {self.model}"})
+        await self.emit({"type": "system", "text": f"模式 {MODES[self.mode][0]} · 模型 {self.model} · effort {self.effort}"})
         await broadcast({"type": "session_update", **self.summary()})
 
     async def can_use_tool(self, tool, tool_input, ctx):
@@ -245,7 +255,7 @@ class Live:
             # 不加载 user/project 设置：否则 settings 里的 permissions 会绕过 App 的模式控制（实测）。
             # 中转凭据和模型名由 settings_env() 显式注入。
             setting_sources=[], env=settings_env(),
-            model=MODELS[self.model])
+            model=MODELS[self.model], effort=self.effort)
         self.client = sdk.ClaudeSDKClient(options=opts)
         await self.client.connect()
 
@@ -484,7 +494,8 @@ async def ws_endpoint(ws: WebSocket):
     sessions = await asyncio.to_thread(session_list)
     await ws.send_text(json.dumps({"type": "hello", "workdir": str(WORKDIR), "sessions": sessions,
                                    "pending": list(pending_info.values()),
-                                   "modes": [{"id": k, "label": v} for k, v in MODES.items()],
+                                   "modes": [{"id": k, "label": v[0], "desc": v[1]} for k, v in MODES.items()],
+                                   "efforts": EFFORTS, "default_effort": DEFAULT_EFFORT,
                                    "models": list(MODELS.keys()),
                                    "default_mode": DEFAULT_MODE, "default_model": DEFAULT_MODEL},
                                   ensure_ascii=False, default=str))
@@ -494,7 +505,7 @@ async def ws_endpoint(ws: WebSocket):
             t = msg.get("type")
             if t == "new_session":
                 sid = uuid.uuid4().hex[:12]
-                lives[sid] = Live(sid, mode=msg.get("mode"), model=msg.get("model"))
+                lives[sid] = Live(sid, mode=msg.get("mode"), model=msg.get("model"), effort=msg.get("effort"))
                 await broadcast({"type": "session_update", **lives[sid].summary()})
                 await ws.send_text(json.dumps({"type": "session_created", "sid": sid}))
             elif t == "list_sessions":
@@ -512,7 +523,7 @@ async def ws_endpoint(ws: WebSocket):
                 await ws.send_text(json.dumps({"type": "history", "sid": sid, "events": evs},
                                               ensure_ascii=False, default=str))
             elif t == "set_options":
-                await get_live(msg["sid"]).set_options(msg.get("mode"), msg.get("model"))
+                await get_live(msg["sid"]).set_options(msg.get("mode"), msg.get("model"), msg.get("effort"))
             elif t == "send":
                 await get_live(msg["sid"]).send(msg["text"])
             elif t == "permission":

@@ -7,13 +7,26 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		4822AE980CAA012EDEC3AEBB /* ClaudeRemoteUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07A291DB83CA3879D249CBFB /* ClaudeRemoteUITests.swift */; };
 		DE7709B67AEF17E897BB7070 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = E59A4103899B1E0D99BD6273 /* Views.swift */; };
 		F97C87F61D38302F113F181A /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = 294822817882637622E14B31 /* Store.swift */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		8D9647D6F28CECA1C6321F52 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B37677F843B9E2E61127C71A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F3929B3B91E1AC5D20ABF740;
+			remoteInfo = ClaudeRemote;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
+		07A291DB83CA3879D249CBFB /* ClaudeRemoteUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeRemoteUITests.swift; sourceTree = "<group>"; };
 		294822817882637622E14B31 /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
-		415C3A92863A4D8168E627C8 /* ClaudeRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClaudeRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		415C3A92863A4D8168E627C8 /* ClaudeRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClaudeRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4CA3E62A91F35E937AC43F95 /* ClaudeRemoteUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ClaudeRemoteUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7A86C32322966A1EE3D04B4F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		E59A4103899B1E0D99BD6273 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -23,6 +36,7 @@
 			isa = PBXGroup;
 			children = (
 				B004280AC8735F0BD7A315F6 /* ClaudeRemote */,
+				EFDB496F5D408819018E187D /* ClaudeRemoteUITests */,
 				4CDE0F4356F7FAEE33CFC70B /* Products */,
 			);
 			sourceTree = "<group>";
@@ -31,6 +45,7 @@
 			isa = PBXGroup;
 			children = (
 				415C3A92863A4D8168E627C8 /* ClaudeRemote.app */,
+				4CA3E62A91F35E937AC43F95 /* ClaudeRemoteUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -43,6 +58,14 @@
 				E59A4103899B1E0D99BD6273 /* Views.swift */,
 			);
 			path = ClaudeRemote;
+			sourceTree = "<group>";
+		};
+		EFDB496F5D408819018E187D /* ClaudeRemoteUITests */ = {
+			isa = PBXGroup;
+			children = (
+				07A291DB83CA3879D249CBFB /* ClaudeRemoteUITests.swift */,
+			);
+			path = ClaudeRemoteUITests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -65,6 +88,24 @@
 			productReference = 415C3A92863A4D8168E627C8 /* ClaudeRemote.app */;
 			productType = "com.apple.product-type.application";
 		};
+		F5FFF930239969EADBA462E4 /* ClaudeRemoteUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D8FA9080B221FE163A839559 /* Build configuration list for PBXNativeTarget "ClaudeRemoteUITests" */;
+			buildPhases = (
+				2A95DEAD8A57ABEADC0B28A5 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C1D31077DDD191BEE7D9B738 /* PBXTargetDependency */,
+			);
+			name = ClaudeRemoteUITests;
+			packageProductDependencies = (
+			);
+			productName = ClaudeRemoteUITests;
+			productReference = 4CA3E62A91F35E937AC43F95 /* ClaudeRemoteUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -76,6 +117,9 @@
 				TargetAttributes = {
 					F3929B3B91E1AC5D20ABF740 = {
 						ProvisioningStyle = Automatic;
+					};
+					F5FFF930239969EADBA462E4 = {
+						TestTargetID = F3929B3B91E1AC5D20ABF740;
 					};
 				};
 			};
@@ -94,6 +138,7 @@
 			projectRoot = "";
 			targets = (
 				F3929B3B91E1AC5D20ABF740 /* ClaudeRemote */,
+				F5FFF930239969EADBA462E4 /* ClaudeRemoteUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -108,7 +153,23 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2A95DEAD8A57ABEADC0B28A5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4822AE980CAA012EDEC3AEBB /* ClaudeRemoteUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C1D31077DDD191BEE7D9B738 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F3929B3B91E1AC5D20ABF740 /* ClaudeRemote */;
+			targetProxy = 8D9647D6F28CECA1C6321F52 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		559A7534B608A762B4F0BC8C /* Release */ = {
@@ -167,6 +228,23 @@
 			};
 			name = Release;
 		};
+		6E53A5844E43B91CA16DE340 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.liyu.clauderemote.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = ClaudeRemote;
+			};
+			name = Release;
+		};
 		7778E938B8298DD8865C2604 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -212,6 +290,23 @@
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B849378034AD12885306A728 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.liyu.clauderemote.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = ClaudeRemote;
 			};
 			name = Debug;
 		};
@@ -286,6 +381,15 @@
 			buildConfigurations = (
 				DCF259C48848F2E18129CE18 /* Debug */,
 				559A7534B608A762B4F0BC8C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D8FA9080B221FE163A839559 /* Build configuration list for PBXNativeTarget "ClaudeRemoteUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B849378034AD12885306A728 /* Debug */,
+				6E53A5844E43B91CA16DE340 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
