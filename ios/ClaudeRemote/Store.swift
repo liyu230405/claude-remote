@@ -37,6 +37,18 @@ struct Event: Identifiable {
     var cost: Double?
 }
 
+/// daemon 每 1.5 秒推一次：Claude 现在在干什么、有没有可能卡住。
+struct Activity: Equatable {
+    var phase: String          // thinking / writing / tool / approval / retry / dead ...
+    var level: String          // ok / warn / bad
+    var label: String
+    var detail: String
+    var timer: Double          // 当前阶段已持续秒数（工具阶段是工具已运行时间）
+    var idle: Double           // 距离上次有输出多久
+    var elapsed: Double        // 本轮已用时
+    var received = Date()      // 收到的时刻，用来在两次推送之间本地累加计时
+}
+
 struct PermissionReq: Identifiable {
     var id: String
     var sid: String
@@ -104,7 +116,7 @@ final class Store: ObservableObject {
         guard id != activeHostID || !connected else { return }
         disconnect()
         activeHostID = id
-        sessions = []; events = [:]; streaming = [:]; permissions = []
+        sessions = []; events = [:]; streaming = [:]; activity = [:]; permissions = []
         status = MachineStatus(); selected = nil; lastError = ""
         connect()
     }
@@ -114,6 +126,7 @@ final class Store: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var events: [String: [Event]] = [:]
     @Published var streaming: [String: String] = [:]
+    @Published var activity: [String: Activity] = [:]
     @Published var permissions: [PermissionReq] = []
     @Published var status = MachineStatus()
     @Published var selected: String?
@@ -171,6 +184,7 @@ final class Store: ObservableObject {
                 switch result {
                 case .failure(let e):
                     self.connected = false
+                    self.activity = [:]
                     self.lastError = "连接断开：\(e.localizedDescription)"
                     self.scheduleReconnect()
                 case .success(let msg):
@@ -355,6 +369,15 @@ final class Store: ObservableObject {
                                    fake: (o["fake"] as? Bool) ?? false)
         case "text_delta":
             if let sid { streaming[sid, default: ""] += str(o["text"]) }
+        case "activity":
+            guard let sid else { return }
+            if (o["phase"] as? String) == "idle" || o["label"] == nil {
+                activity[sid] = nil
+            } else {
+                activity[sid] = Activity(phase: str(o["phase"]), level: str(o["level"]), label: str(o["label"]),
+                                         detail: str(o["detail"]), timer: (o["timer"] as? Double) ?? 0,
+                                         idle: (o["idle"] as? Double) ?? 0, elapsed: (o["elapsed"] as? Double) ?? 0)
+            }
         case "permission_request":
             addPermission(o)
         case "permission_resolved":
@@ -367,6 +390,9 @@ final class Store: ObservableObject {
                 return
             }
             if type == "assistant_text" || type == "turn_end" { streaming[sid] = nil }
+            if type == "turn_end" {
+                activity[sid] = nil
+            }
             if type != "turn_end" { events[sid, default: []].append(toEvent(o)) }
         }
     }

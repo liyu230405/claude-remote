@@ -64,6 +64,27 @@ final class ClaudeRemoteUITests: XCTestCase {
         let s2 = XCTAttachment(screenshot: app.screenshot()); s2.lifetime = .keepAlways; add(s2)
     }
 
+    /// 卡顿提示：连假模式 daemon（8802，不花钱），发 #retry 模拟接口报错重试，状态条应点明是接口问题。
+    func testActivityBarShowsRetry() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["CR_TEST_HOST"] = "127.0.0.1:8802|fake"
+        app.launchArguments += ["-testSend", "#retry 看状态条"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars.buttons["新建会话"].firstMatch.waitForExistence(timeout: 15))
+        sleep(2); app.navigationBars.buttons["新建会话"].firstMatch.tap()
+
+        let bar = app.descendants(matching: .any)["activityBar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 10), "没有出现状态条")
+        let text = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '接口出错'")).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 15), "状态条没显示接口重试")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '529'")).firstMatch.exists, "没显示错误码")
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "activity-retry"; shot.lifetime = .keepAlways; add(shot)
+
+        // 回合结束后状态条消失
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: bar)
+        XCTAssertEqual(XCTWaiter().wait(for: [gone], timeout: 30), .completed, "回合结束后状态条没消失")
+    }
+
     private func waitLabel(_ e: XCUIElement, contains s: String, timeout: TimeInterval = 5) -> Bool {
         let end = Date().addingTimeInterval(timeout)
         while Date() < end {

@@ -18,6 +18,12 @@ async def turn(ws, sid, allow=None):
         _, more = await recv_until(ws, lambda m: m["type"] == "turn_end"); seen += more
     assert "text_delta" in seen and "tool_result" in seen and "result" in seen, seen
     return asked
+async def activity_check(ws, sid):
+    """#retry 场景：应收到 level=warn 的 api_retry 提示，回合结束后收到 phase=idle 清除。"""
+    await ws.send(json.dumps({"type": "send", "sid": sid, "text": "#retry 测试"}))
+    a, _ = await recv_until(ws, lambda m: m["type"] == "activity" and m.get("phase") == "retry", 60)
+    assert a["level"] in ("warn", "bad") and "529" in a["detail"] and "重试" in a["label"], a
+    await recv_until(ws, lambda m: m["type"] == "activity" and m.get("phase") == "idle", 600)
 async def main():
     try:
         async with websockets.connect(URL + "wrong") as ws: await ws.recv()
@@ -40,6 +46,8 @@ async def main():
         print("PASS 切换到 auto / opus")
         assert not await turn(ws, sid), "auto 模式下 nvidia-smi 不应询问"
         print("PASS auto 模式安全命令免审批")
+        await activity_check(ws, sid)
+        print("PASS 卡顿提示：接口重试被识别，回合结束后清除")
         await ws.send(json.dumps({"type": "new_session"}))
         c2, _ = await recv_until(ws, lambda m: m["type"] == "session_update" and m["sid"] != sid)
         assert c2["mode"] == "auto", c2
@@ -49,6 +57,6 @@ async def main():
         await ws.send(json.dumps({"type": "open", "sid": sid}))
         h, _ = await recv_until(ws, lambda m: m["type"] == "history")
         kinds = [e["type"] for e in h["events"]]
-        assert kinds.count("user") == 3 and "tool_result" in kinds, kinds
+        assert kinds.count("user") == 4 and "tool_result" in kinds, kinds
         print("PASS 重连后回放", len(kinds), "条事件")
 asyncio.run(main())

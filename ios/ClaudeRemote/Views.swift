@@ -243,6 +243,60 @@ struct SessionRow: View {
         .padding(.vertical, 2)
     }
 }
+// MARK: - 运行状态（思考中 / 工具在跑 / 可能卡住）
+
+/// 对话底部的一行状态：绿=正常，橙=好久没动静，红=疑似出问题。
+/// 计时在本地每秒累加，daemon 只负责告诉我们"现在是什么阶段"。
+struct ActivityBar: View {
+    @EnvironmentObject var store: Store
+    let sid: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // 没收到 daemon 的状态时（刚发送 / 旧版 daemon），先显示一个通用的"处理中"
+        let a = store.activity[sid]
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let extra = a.map { max(0, ctx.date.timeIntervalSince($0.received)) } ?? 0
+            HStack(alignment: .top, spacing: 10) {
+                icon(a?.level ?? "ok")
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(a?.label ?? "正在连接 Claude").font(.subheadline.weight(.medium))
+                        if let a, a.phase != "approval" {
+                            Text(clock(a.timer + extra)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let a, !a.detail.isEmpty {
+                        Text(a.detail).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(tint(a?.level ?? "ok").opacity(0.12), in: .rect(cornerRadius: 12))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("activityBar")
+        }
+    }
+
+    @ViewBuilder private func icon(_ level: String) -> some View {
+        switch level {
+        case "bad": Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+        case "warn": Image(systemName: "hourglass").foregroundStyle(.orange)
+        default: ProgressView().controlSize(.small)
+        }
+    }
+
+    private func tint(_ level: String) -> Color {
+        switch level { case "bad": .red; case "warn": .orange; default: .secondary }
+    }
+
+    private func clock(_ sec: Double) -> String {
+        let s = Int(sec)
+        return s < 60 ? "\(s) 秒" : "\(s / 60) 分 \(s % 60) 秒"
+    }
+}
+
 // MARK: - 对话
 
 struct ChatView: View {
@@ -258,6 +312,8 @@ struct ChatView: View {
 
     private var session: Session? { store.sessions.first { $0.id == sid } }
     private var busy: Bool { session?.busy ?? false }
+    // 状态条不单靠 busy：activity 消息到达也算（session_update 偶尔会慢一拍）
+    private var showActivity: Bool { busy || store.activity[sid] != nil }
     private var uploading: Bool { attachments.contains { $0.uploading } }
     private var readyFiles: [String] { attachments.compactMap(\.path) }
     private var canSend: Bool {
@@ -273,6 +329,7 @@ struct ChatView: View {
                     if let s = store.streaming[sid], !s.isEmpty {
                         Text(s).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
+                    if showActivity { ActivityBar(sid: sid) }
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .frame(maxWidth: 820)          // 横屏 iPad 上把正文行宽控制在舒适范围
@@ -283,6 +340,7 @@ struct ChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: store.events[sid]?.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             .onChange(of: store.streaming[sid]) { _, _ in proxy.scrollTo("bottom") }
+            .onChange(of: store.activity[sid]?.level) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
         }
         .overlay {
             if store.loadingHistory && (store.events[sid] ?? []).isEmpty {
@@ -306,6 +364,13 @@ struct ChatView: View {
             if case .success(let urls) = result { for u in urls { addFile(u) } }
         }
         #if DEBUG
+        .task {
+            // UI 测试用：-testSend "文本" 时自动发一条消息（模拟器里键盘焦点不稳定，绕开打字）
+            if let t = UserDefaults.standard.string(forKey: "testSend"), !t.isEmpty, (store.events[sid] ?? []).isEmpty {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                store.sendText(t)
+            }
+        }
         .task {
             // UI 测试用：-testUpload 1 时自动附上一张内置图片，走真实上传流程
             if UserDefaults.standard.bool(forKey: "testUpload"), attachments.isEmpty,

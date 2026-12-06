@@ -11,6 +11,7 @@
 """
 import asyncio
 import json
+import math
 import os
 import platform
 import re
@@ -94,6 +95,66 @@ MODELS = _models()
 DEFAULT_MODEL = os.environ.get("CR_DEFAULT_MODEL", "sonnet")
 if DEFAULT_MODEL not in MODELS:
     DEFAULT_MODEL = "sonnet"
+
+# ---- 卡顿提示：判断"在思考 / 在跑工具 / 出问题了" ----
+# 模型阶段（思考、输出、等待）多久没有新内容算"可能卡住"。高 effort 深度思考本来就慢，阈值放宽。
+# CR_STALL_WARN / CR_STALL_BAD（秒）可覆盖，测试时调小。
+HEARTBEAT_S = 1.5
+
+
+def stall_limits(effort: str) -> tuple[float, float]:
+    deep = effort in ("xhigh", "max")
+    warn = float(os.environ.get("CR_STALL_WARN") or (90 if deep else 45))
+    bad = float(os.environ.get("CR_STALL_BAD") or (240 if deep else 120))
+    return warn, max(bad, warn)
+
+
+def _dur(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec} 秒" if sec < 60 else f"{sec // 60} 分 {sec % 60} 秒"
+
+
+MODEL_PHASES = {
+    "waiting": "正在思考",
+    "thinking": "正在思考",
+    "writing": "正在输出回答",
+    "tool_input": "正在生成工具调用",
+}
+
+
+def classify_activity(phase: str, idle: float, effort: str, tool: str = "", tool_elapsed: float = 0,
+                      retry: dict | None = None, now: float | None = None) -> dict:
+    """把当前状态翻译成 {level: ok|warn|bad, label, detail}。纯函数，方便测试。
+    idle = 距离上次收到任何输出（含思考内容）过了多久。"""
+    if phase == "dead":
+        return {"level": "bad", "label": "Claude 进程已退出", "detail": "本机上的 Claude 进程没了，这一轮不会再有输出。点停止后重新发送。"}
+    if phase == "approval":
+        return {"level": "ok", "label": f"等待你批准 {tool}", "detail": "批准或拒绝之后才会继续，不是卡住。"}
+    if phase == "retry" and retry:
+        now = now or time.time()
+        n, m = retry.get("attempt", 0), retry.get("max_retries", 0)
+        remain = retry.get("ts", now) + retry.get("delay_ms", 0) / 1000 - now
+        why = retry.get("error") or "未知错误"
+        if retry.get("status"):
+            why += f"（HTTP {retry['status']}）"
+        if retry.get("waited_ms"):
+            why += f"，已等待 {_dur(retry['waited_ms'] / 1000)} 无响应"
+        nxt = f"{math.ceil(remain)} 秒后重试" if remain > 0 else "正在重试…"
+        return {"level": "bad" if n >= 4 else "warn", "label": f"接口出错，重试中（{n}/{m}）",
+                "detail": f"{why}。{nxt}。多半是中转站或网络问题，不是模型在思考。"}
+    if phase == "tool":
+        d = "命令仍在运行，是工具在跑，不是模型卡住。" if tool_elapsed >= 60 else ""
+        return {"level": "ok", "label": f"正在执行 {tool}", "detail": d}
+    label = MODEL_PHASES.get(phase, "处理中")
+    warn, bad = stall_limits(effort)
+    if idle >= bad:
+        return {"level": "bad", "label": "疑似卡住",
+                "detail": f"已 {_dur(idle)} 没有任何输出，也没报错。很可能网络或中转站卡住了，建议点停止后重试。"}
+    if idle >= warn:
+        return {"level": "warn", "label": f"{label}…好久没动静了",
+                "detail": f"已 {_dur(idle)} 没有新内容。effort {effort} 时深度思考可能要几分钟；若一直不动，可以停止后重试。"}
+    return {"level": "ok", "label": label, "detail": ""}
+
 
 clients: set[WebSocket] = set()
 lives: dict[str, "Live"] = {}
@@ -193,6 +254,71 @@ class Live:
         self.task: asyncio.Task | None = None
         self.cost = 0.0
         self.tokens = {"input": 0, "output": 0, "cache_read": 0}
+        self.reset_activity()
+
+    # ---- 活动跟踪（给 App 的卡顿提示用）----
+    def reset_activity(self):
+        now = time.time()
+        self.turn_start = now
+        self.last_progress = now      # 上次收到任何输出
+        self.model_phase = "waiting"  # waiting / thinking / writing / tool_input
+        self.model_tool = ""
+        self.running_tools: dict[str, tuple[str, float]] = {}
+        self.approvals = 0
+        self.retry: dict | None = None
+        self._pk: tuple | None = None
+        self._pk_ts = now
+
+    def progress(self, phase: str | None = None, tool: str | None = None):
+        """收到任何输出都算"还活着"：清掉重试状态，重置无输出计时。"""
+        self.last_progress = time.time()
+        self.retry = None
+        if phase:
+            self.model_phase = phase
+            self.model_tool = tool or ""
+
+    def proc_dead(self) -> bool:
+        proc = getattr(getattr(self.client, "_transport", None), "_process", None)
+        return proc is not None and getattr(proc, "returncode", None) is not None
+
+    def activity(self) -> dict | None:
+        if not self.busy:
+            return None
+        now = time.time()
+        tool, tool_elapsed = "", 0.0
+        if self.proc_dead():
+            phase = "dead"
+        elif self.approvals:
+            phase = "approval"
+            tool = next(iter(pending_info.values()), {}).get("tool", "") if pending_info else ""
+        elif self.retry:
+            phase = "retry"
+        elif self.running_tools:
+            phase = "tool"
+            tid = max(self.running_tools, key=lambda k: self.running_tools[k][1])
+            tool = self.running_tools[tid][0]
+            tool_elapsed = now - min(t for _, t in self.running_tools.values())
+        else:
+            phase, tool = self.model_phase, self.model_tool
+        key = (phase, tool)
+        if key != self._pk:
+            self._pk, self._pk_ts = key, now
+        idle = now - self.last_progress
+        info = classify_activity(phase, idle, self.effort, tool, tool_elapsed, self.retry, now)
+        if phase == "approval":
+            for p in pending_info.values():
+                if p.get("sid") == self.sid:
+                    info["label"] = f"等待你批准 {p.get('tool', '')}"
+        return {"phase": phase, **info, "tool": tool, "idle": round(idle, 1),
+                "timer": round(tool_elapsed if phase == "tool" else now - self._pk_ts, 1),
+                "elapsed": round(now - self.turn_start, 1)}
+
+    async def _heartbeat(self):
+        while True:
+            a = self.activity()
+            if a:
+                await broadcast({"type": "activity", "sid": self.sid, **a})
+            await asyncio.sleep(HEARTBEAT_S)
 
     async def emit(self, ev: dict):
         ev = {"sid": self.sid, "ts": time.time(), **ev}
@@ -235,10 +361,13 @@ class Live:
         info = {"type": "permission_request", "sid": self.sid, "id": pid, "tool": tool,
                 "input": clip(tool_input, 2000), "title": getattr(ctx, "title", None)}
         pending_info[pid] = info
+        self.approvals += 1
         await broadcast(info)
         try:
             ok, note = await fut
         finally:
+            self.approvals = max(0, self.approvals - 1)
+            self.progress()
             pending.pop(pid, None)
             pending_info.pop(pid, None)
             await broadcast({"type": "permission_resolved", "sid": self.sid, "id": pid})
@@ -272,6 +401,8 @@ class Live:
         self.task = asyncio.create_task(self._run(text))
 
     async def _run(self, text: str):
+        self.reset_activity()
+        beat = asyncio.create_task(self._heartbeat())
         try:
             if FAKE:
                 await fake_turn(self, text)
@@ -286,19 +417,42 @@ class Live:
             await self.emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
             await self.close_client()
         finally:
+            beat.cancel()
             self.busy = False
+            await broadcast({"type": "activity", "sid": self.sid, "phase": "idle"})
             await self.emit({"type": "turn_end"})
             await broadcast({"type": "session_update", **self.summary()})
 
     async def handle(self, m):
+        # 子 agent / 后台任务的输出同样说明"还活着"
+        if not (isinstance(m, sdk.SystemMessage) and m.subtype == "api_retry"):
+            self.progress()
         if isinstance(m, sdk.StreamEvent):
             ev = m.event or {}
-            if ev.get("type") == "content_block_delta":
+            et = ev.get("type")
+            if et == "message_start":
+                self.model_phase, self.model_tool = "waiting", ""
+            elif et == "content_block_start":
+                cb = ev.get("content_block") or {}
+                bt = cb.get("type", "")
+                if bt in ("thinking", "redacted_thinking"):
+                    self.model_phase, self.model_tool = "thinking", ""
+                elif bt == "text":
+                    self.model_phase, self.model_tool = "writing", ""
+                elif bt in ("tool_use", "server_tool_use"):
+                    self.model_phase, self.model_tool = "tool_input", cb.get("name", "")
+            elif et == "content_block_delta":
                 d = ev.get("delta", {})
                 if d.get("type") == "text_delta":
                     await broadcast({"type": "text_delta", "sid": self.sid, "text": d.get("text", "")})
         elif isinstance(m, sdk.SystemMessage):
-            if m.subtype == "init":
+            if m.subtype == "api_retry":
+                d = m.data or {}
+                nr = d.get("no_response") or {}
+                self.retry = {"attempt": d.get("attempt", 0), "max_retries": d.get("max_retries", 0),
+                              "delay_ms": d.get("retry_delay_ms", 0), "status": d.get("error_status"),
+                              "error": str(d.get("error") or ""), "waited_ms": nr.get("waited_ms"), "ts": time.time()}
+            elif m.subtype == "init":
                 self.sdk_id = m.data.get("session_id", self.sdk_id)
                 self.seen_ids.add(self.sdk_id)
                 await self.emit({"type": "system", "text": f"模型 {m.data.get('model')} · 目录 {m.data.get('cwd')}"})
@@ -311,12 +465,15 @@ class Live:
                 elif isinstance(b, sdk.ThinkingBlock):
                     await self.emit({"type": "thinking", "text": clip(b.thinking, 1500)})
                 elif isinstance(b, sdk.ToolUseBlock):
+                    self.running_tools[b.id] = (b.name, time.time())
                     await self.emit({"type": "tool_use", "id": b.id, "tool": b.name, "input": clip(b.input, 2000)})
+            self.model_phase, self.model_tool = "waiting", ""
         elif isinstance(m, sdk.UserMessage):
             if m.parent_tool_use_id or not isinstance(m.content, list):
                 return
             for b in m.content:
                 if isinstance(b, sdk.ToolResultBlock):
+                    self.running_tools.pop(b.tool_use_id, None)
                     await self.emit({"type": "tool_result", "id": b.tool_use_id,
                                      "text": clip(result_text(b.content)), "error": bool(b.is_error)})
         elif isinstance(m, sdk.ResultMessage):
@@ -359,6 +516,19 @@ class Live:
 async def fake_turn(live: Live, text: str):
     """CR_FAKE=1 时的假回合：不花钱，走一遍流式文本 + 工具审批 + 结果，用来测 App。"""
     await live.emit({"type": "system", "text": "（假模式，未调用 API）"})
+    # 卡顿提示的演示场景：消息里带 #retry / #stall 时模拟接口重试 / 长时间无输出
+    if "#retry" in text:
+        live.model_phase = "waiting"
+        for n in (1, 2, 3):
+            live.retry = {"attempt": n, "max_retries": 10, "delay_ms": 4000, "status": 529,
+                          "error": "overloaded", "waited_ms": None, "ts": time.time()}
+            await asyncio.sleep(4)
+        live.progress()
+    if "#stall" in text:
+        live.model_phase = "thinking"
+        await asyncio.sleep(float(os.environ.get("CR_STALL_BAD") or 120) + 3)
+        live.progress()
+    live.model_phase = "writing"
     for w in f"收到：{text}。我先看一下 GPU。".split():
         await broadcast({"type": "text_delta", "sid": live.sid, "text": w + " "})
         await asyncio.sleep(0.15)
