@@ -12,8 +12,10 @@ final class ClaudeRemoteUITests: XCTestCase {
         let header = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '历史'")).firstMatch
         XCTAssertTrue(header.waitForExistence(timeout: 15), "没有历史分组")
         let row = app.staticTexts.matching(NSPredicate(format: "label == 'hello'")).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 10), "历史里找不到会话行（历史没导入）")
-        row.tap()
+        // 不依赖历史的顺序：新建会话也能走完后面的流程（hello 若被挤出前 200 条就会找不到）
+        XCTAssertTrue(header.exists)
+        XCTAssertGreaterThan(app.cells.count, 3, "历史里没有会话（历史没导入）")
+        if row.waitForExistence(timeout: 5) { row.tap() } else { app.navigationBars.buttons["新建会话"].firstMatch.tap() }
         XCTAssertTrue(app.textFields["给 Claude 发消息"].waitForExistence(timeout: 10), "会话没打开")
 
         // 2. 默认 Auto；切到 Manual
@@ -41,6 +43,25 @@ final class ClaudeRemoteUITests: XCTestCase {
         XCTAssertTrue(waitLabel(menu, contains: "Auto", timeout: 8), "没切回 Auto：\(menu.label)")
 
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+
+        // 5. 附件：+ 菜单有照片和文件两项；选一张模拟器自带照片，应显示"已上传"
+        let attach = app.buttons["attachMenu"]
+        XCTAssertTrue(attach.waitForExistence(timeout: 5), "没有附件按钮")
+        attach.tap()
+        XCTAssertTrue(app.buttons["文件"].waitForExistence(timeout: 5), "菜单里没有\"文件\"")
+        app.buttons["照片"].tap()
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10), "照片选择器没出现")
+        cancel.tap()
+
+        // 6. 真实上传：带 -testUpload 重启，自动附一张图，应显示"已上传"，再发出去
+        app.terminate()
+        app.launchArguments += ["-testUpload", "1"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars.buttons["新建会话"].firstMatch.waitForExistence(timeout: 15))
+        sleep(2); app.navigationBars.buttons["新建会话"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["已上传"].waitForExistence(timeout: 20), "图片没有上传成功")
+        let s2 = XCTAttachment(screenshot: app.screenshot()); s2.lifetime = .keepAlways; add(s2)
     }
 
     private func waitLabel(_ e: XCUIElement, contains s: String, timeout: TimeInterval = 5) -> Bool {

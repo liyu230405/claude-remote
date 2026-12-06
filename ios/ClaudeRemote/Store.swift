@@ -230,9 +230,34 @@ final class Store: ObservableObject {
         modes.first { $0.id == id }?.label ?? (id ?? "")
     }
 
-    func sendText(_ text: String) {
-        guard let sid = selected, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        send(["type": "send", "sid": sid, "text": text])
+    func sendText(_ text: String, files: [String] = []) {
+        guard let sid = selected,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty else { return }
+        send(["type": "send", "sid": sid, "text": text, "files": files])
+    }
+
+    /// 上传一个文件到当前主机，返回它在会话工作目录里的相对路径（uploads/xxx）。
+    func upload(data: Data, filename: String) async throws -> String {
+        guard let h = activeHost else { throw UploadError.message("没有选中主机") }
+        var comps = URLComponents(string: "http://\(h.address)/upload")
+        if let sid = selected { comps?.queryItems = [URLQueryItem(name: "sid", value: sid)] }
+        guard let url = comps?.url else { throw UploadError.message("地址格式不对") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(h.token, forHTTPHeaderField: "X-Token")
+        req.setValue(filename.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file",
+                     forHTTPHeaderField: "X-Filename")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 120
+        let (body, resp) = try await URLSession.shared.upload(for: req, from: data)
+        guard let http = resp as? HTTPURLResponse else { throw UploadError.message("没有响应") }
+        guard http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let path = obj["path"] as? String else {
+            let detail = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["detail"] as? String
+            throw UploadError.message(detail ?? "上传失败（HTTP \(http.statusCode)）")
+        }
+        return path
     }
 
     func answer(_ p: PermissionReq, allow: Bool) {
@@ -345,4 +370,20 @@ final class Store: ObservableObject {
             if type != "turn_end" { events[sid, default: []].append(toEvent(o)) }
         }
     }
+}
+
+enum UploadError: LocalizedError {
+    case message(String)
+    var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
+}
+
+/// 输入框里待发送的附件。上传完成后才有 path。
+struct Attachment: Identifiable, Equatable {
+    let id = UUID()
+    var name: String
+    var isImage: Bool
+    var thumbnail: UIImage?
+    var path: String?
+    var error: String?
+    var uploading: Bool { path == nil && error == nil }
 }

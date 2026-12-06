@@ -23,7 +23,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psutil
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from urllib.parse import unquote
 
 import claude_agent_sdk as sdk
 
@@ -484,6 +485,45 @@ def health():
     return {"ok": True}
 
 
+MAX_UPLOAD = 50 * 1024 * 1024  # 50 MB
+_SAFE_NAME = re.compile(r"[^\w.\-一-鿿 ]+")
+
+
+def _safe_filename(name: str) -> str:
+    """只保留文件名本身，去掉路径和奇怪字符，防止 ../ 之类写到工作目录外面。"""
+    base = Path(name.replace("\\", "/")).name.strip() or "file"
+    base = _SAFE_NAME.sub("_", base)[:120].lstrip(".") or "file"
+    return base
+
+
+@app.post("/upload")
+async def upload(request: Request):
+    """App 上传文件：原始字节放在请求体里，文件名放在 X-Filename（URL 编码）。
+    存到会话工作目录的 uploads/ 下，返回相对路径，发消息时附给 Claude。"""
+    if not TOKEN or not secrets.compare_digest(request.headers.get("x-token", ""), TOKEN):
+        raise HTTPException(status_code=401, detail="令牌不对")
+    sid = request.query_params.get("sid", "")
+    live = get_live(sid) if sid else None
+    base = Path(live.cwd if live else WORKDIR)
+    name = _safe_filename(unquote(request.headers.get("x-filename", "file")))
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(status_code=413, detail="文件超过 50 MB")
+    folder = base / "uploads"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem, suffix = Path(name).stem, Path(name).suffix
+    target = folder / name
+    n = 1
+    while target.exists():
+        target = folder / f"{stem}-{n}{suffix}"
+        n += 1
+    target.write_bytes(bytes(data))
+    rel = target.relative_to(base).as_posix()
+    return {"path": rel, "name": target.name, "size": len(data)}
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     if not TOKEN or not secrets.compare_digest(ws.query_params.get("token", ""), TOKEN):
@@ -525,7 +565,13 @@ async def ws_endpoint(ws: WebSocket):
             elif t == "set_options":
                 await get_live(msg["sid"]).set_options(msg.get("mode"), msg.get("model"), msg.get("effort"))
             elif t == "send":
-                await get_live(msg["sid"]).send(msg["text"])
+                text = msg.get("text", "")
+                files = [f for f in (msg.get("files") or []) if isinstance(f, str) and f.startswith("uploads/")]
+                if files:
+                    listing = "\n".join(f"- {f}" for f in files)
+                    text = (text + "\n\n" if text.strip() else "") + \
+                        f"[我上传了以下文件，在当前工作目录下，请用 Read 工具查看]\n{listing}"
+                await get_live(msg["sid"]).send(text)
             elif t == "permission":
                 fut = pending.get(msg["id"])
                 if fut and not fut.done():

@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 // 界面依据 apple-design-skill（Apple HIG 镜像）重构。
 // 功能层（系统 Liquid Glass）：导航栏、工具栏、底部输入框。
@@ -197,8 +199,8 @@ struct MachineSummary: View {
                     Label("\(Int(store.status.cpu))%", systemImage: "cpu").accessibilityLabel("CPU \(Int(store.status.cpu))%")
                     Label("\(Int(store.status.ram))%", systemImage: "square.stack.3d.up").accessibilityLabel("内存 \(Int(store.status.ram))%")
                     if let p = store.status.plugged {
-                        Label(p ? "插电" : "\(store.status.battery ?? 0)%",
-                              systemImage: p ? "powerplug.fill" : "battery.25")
+                        // 不用电池图标：SF Symbols 只有几档固定电量，和实际百分比对不上
+                        Text(p ? "插电" : "电池 \(store.status.battery ?? 0)%")
                             .foregroundStyle(p ? Color.secondary : Color.orange)
                             .accessibilityLabel(p ? "已插电" : "电池 \(store.status.battery ?? 0)%")
                     }
@@ -249,11 +251,18 @@ struct ChatView: View {
     @State private var draft = ""
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var attachments: [Attachment] = []
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showPhotos = false
+    @State private var showFiles = false
 
     private var session: Session? { store.sessions.first { $0.id == sid } }
     private var busy: Bool { session?.busy ?? false }
+    private var uploading: Bool { attachments.contains { $0.uploading } }
+    private var readyFiles: [String] { attachments.compactMap(\.path) }
     private var canSend: Bool {
-        store.connected && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        store.connected && !uploading &&
+        (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyFiles.isEmpty)
     }
 
     var body: some View {
@@ -287,6 +296,28 @@ struct ChatView: View {
                 .padding(.horizontal, 24)
                 .padding(.bottom, 12)
         }
+        .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            for item in items { addPhoto(item) }
+        }
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { for u in urls { addFile(u) } }
+        }
+        #if DEBUG
+        .task {
+            // UI 测试用：-testUpload 1 时自动附上一张内置图片，走真实上传流程
+            if UserDefaults.standard.bool(forKey: "testUpload"), attachments.isEmpty,
+               let img = UIImage(systemName: "photo")?.withTintColor(.orange),
+               let data = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData(actions: { _ in
+                   img.draw(in: CGRect(x: 0, y: 0, width: 64, height: 64)) }) as Data? {
+                let a = Attachment(name: "test.png", isImage: true, thumbnail: UIImage(data: data))
+                attachments.append(a)
+                await upload(a.id, data: data, name: "test.png")
+            }
+        }
+        #endif
         .navigationTitle(session?.title ?? "会话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -297,8 +328,75 @@ struct ChatView: View {
     /// 功能层：一个玻璃容器里放输入框和发送/停止按钮。
     /// 按 skill 的 Chat 示例用 safeAreaInset 而不是 safeAreaBar（后者 @FocusState 有已知问题）。
     private var composer: some View {
+        VStack(spacing: 8) {
+            if !attachments.isEmpty { attachmentStrip }
+            composerBar
+        }
+    }
+
+    /// 待发送附件：内容层，用实色小卡片，不用玻璃（玻璃上不叠玻璃）。
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments) { a in
+                    HStack(spacing: 8) {
+                        if let img = a.thumbnail {
+                            Image(uiImage: img).resizable().scaledToFill()
+                                .frame(width: 36, height: 36).clipShape(.rect(cornerRadius: 8))
+                        } else {
+                            Image(systemName: a.isImage ? "photo" : "doc")
+                                .frame(width: 36, height: 36)
+                                .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 8))
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(a.name).font(.footnote).lineLimit(1).truncationMode(.middle)
+                            if let e = a.error {
+                                Text(e).font(.caption).foregroundStyle(.red).lineLimit(1)
+                            } else if a.uploading {
+                                Text("上传中…").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("已上传").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: 160, alignment: .leading)
+                        if a.uploading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button {
+                                attachments.removeAll { $0.id == a.id }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除 \(a.name)")
+                        }
+                    }
+                    .padding(6)
+                    .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 12))
+                }
+            }
+        }
+    }
+
+    private var composerBar: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(alignment: .bottom, spacing: 10) {
+                Menu {
+                    Button("照片", systemImage: "photo.on.rectangle") { showPhotos = true }
+                    Button("文件", systemImage: "doc") { showFiles = true }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .tint(.primary)
+                .disabled(!store.connected)
+                .accessibilityLabel("添加附件")
+                .accessibilityIdentifier("attachMenu")
+
                 TextField("给 Claude 发消息", text: $draft, axis: .vertical)
                     .lineLimit(1...8)
                     .focused($focused)
@@ -338,8 +436,55 @@ struct ChatView: View {
 
     private func send() {
         guard canSend else { return }
-        store.sendText(draft)
+        store.sendText(draft, files: readyFiles)
         draft = ""
+        attachments.removeAll { $0.path != nil }
+    }
+
+    private func addPhoto(_ item: PhotosPickerItem) {
+        let a = Attachment(name: "照片", isImage: true)
+        attachments.append(a)
+        Task {
+            guard let data = try? await item.loadTransferable(type: Data.self) else {
+                return update(a.id) { $0.error = "读取失败" }
+            }
+            // HEIC 等格式统一转 JPEG，Claude 一定能读
+            let img = UIImage(data: data)
+            let jpeg = img?.jpegData(compressionQuality: 0.9) ?? data
+            let name = "photo-\(Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false)).replacingOccurrences(of: ":", with: "")).jpg"
+            update(a.id) { $0.name = name; $0.thumbnail = img?.preparingThumbnail(of: CGSize(width: 96, height: 96)) }
+            await upload(a.id, data: jpeg, name: name)
+        }
+    }
+
+    private func addFile(_ url: URL) {
+        let isImage = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) ?? false
+        let a = Attachment(name: url.lastPathComponent, isImage: isImage)
+        attachments.append(a)
+        Task {
+            let ok = url.startAccessingSecurityScopedResource()
+            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else {
+                return update(a.id) { $0.error = "读取失败" }
+            }
+            if isImage, let img = UIImage(data: data) {
+                update(a.id) { $0.thumbnail = img.preparingThumbnail(of: CGSize(width: 96, height: 96)) }
+            }
+            await upload(a.id, data: data, name: url.lastPathComponent)
+        }
+    }
+
+    private func upload(_ id: UUID, data: Data, name: String) async {
+        do {
+            let path = try await store.upload(data: data, filename: name)
+            update(id) { $0.path = path }
+        } catch {
+            update(id) { $0.error = error.localizedDescription }
+        }
+    }
+
+    private func update(_ id: UUID, _ change: (inout Attachment) -> Void) {
+        if let i = attachments.firstIndex(where: { $0.id == id }) { change(&attachments[i]) }
     }
 }
 
