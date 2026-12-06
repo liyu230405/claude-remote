@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		4822AE980CAA012EDEC3AEBB /* ClaudeRemoteUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07A291DB83CA3879D249CBFB /* ClaudeRemoteUITests.swift */; };
+		B635640FB6E61F9963713189 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A9F678A37FD746AFE03DB650 /* Assets.xcassets */; };
 		DE7709B67AEF17E897BB7070 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = E59A4103899B1E0D99BD6273 /* Views.swift */; };
 		F97C87F61D38302F113F181A /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = 294822817882637622E14B31 /* Store.swift */; };
 /* End PBXBuildFile section */
@@ -28,6 +29,7 @@
 		415C3A92863A4D8168E627C8 /* ClaudeRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClaudeRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4CA3E62A91F35E937AC43F95 /* ClaudeRemoteUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ClaudeRemoteUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7A86C32322966A1EE3D04B4F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A9F678A37FD746AFE03DB650 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E59A4103899B1E0D99BD6273 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -53,6 +55,7 @@
 		B004280AC8735F0BD7A315F6 /* ClaudeRemote */ = {
 			isa = PBXGroup;
 			children = (
+				A9F678A37FD746AFE03DB650 /* Assets.xcassets */,
 				7A86C32322966A1EE3D04B4F /* Info.plist */,
 				294822817882637622E14B31 /* Store.swift */,
 				E59A4103899B1E0D99BD6273 /* Views.swift */,
@@ -76,6 +79,7 @@
 			buildConfigurationList = F7AE8F0989E05A9D9DF5140B /* Build configuration list for PBXNativeTarget "ClaudeRemote" */;
 			buildPhases = (
 				025D250E4697B06E78AA64B9 /* Sources */,
+				CCD7B67460A4FD90273D9A28 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -142,6 +146,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		CCD7B67460A4FD90273D9A28 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B635640FB6E61F9963713189 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		025D250E4697B06E78AA64B9 /* Sources */ = {
@@ -231,6 +246,7 @@
 		6E53A5844E43B91CA16DE340 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -296,6 +312,7 @@
 		B849378034AD12885306A728 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
