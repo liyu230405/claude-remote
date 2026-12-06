@@ -13,7 +13,7 @@
 
 /* Begin PBXFileReference section */
 		294822817882637622E14B31 /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
-		415C3A92863A4D8168E627C8 /* ClaudeRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClaudeRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		415C3A92863A4D8168E627C8 /* ClaudeRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClaudeRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7A86C32322966A1EE3D04B4F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		E59A4103899B1E0D99BD6273 /* Views.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */

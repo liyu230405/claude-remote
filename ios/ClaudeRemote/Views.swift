@@ -20,6 +20,23 @@ struct ClaudeRemoteApp: App {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @State private var showSettings = false
+    @State private var search = ""
+    @State private var folderFilter = "全部"
+
+    private var folders: [String] {
+        ["全部"] + Array(Set(store.sessions.map(\.folder))).sorted()
+    }
+
+    private var filtered: [Session] {
+        store.sessions.filter { s in
+            (folderFilter == "全部" || s.folder == folderFilter) &&
+            (search.isEmpty || s.title.localizedCaseInsensitiveContains(search)
+                || (s.cwd ?? "").localizedCaseInsensitiveContains(search))
+        }
+    }
+
+    private var running: [Session] { filtered.filter { $0.live } }
+    private var history: [Session] { filtered.filter { !$0.live } }
 
     var body: some View {
         NavigationSplitView {
@@ -27,21 +44,32 @@ struct RootView: View {
                 Section {
                     StatusCard()
                 }
-                Section("会话") {
-                    ForEach(store.sessions) { s in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                if s.busy { ProgressView().controlSize(.mini) }
-                                Text(s.title).lineLimit(1)
+                if !running.isEmpty {
+                    Section("本次打开的会话") {
+                        ForEach(running) { s in SessionRow(s: s).tag(s.id) }
+                    }
+                }
+                Section {
+                    ForEach(history) { s in SessionRow(s: s).tag(s.id) }
+                    if history.isEmpty {
+                        Text(store.connected ? "没有历史会话" : "未连接").foregroundStyle(.secondary)
+                    }
+                } header: {
+                    HStack {
+                        Text("这台机器的历史会话（\(history.count)）")
+                        Spacer()
+                        Menu {
+                            Picker("目录", selection: $folderFilter) {
+                                ForEach(folders, id: \.self) { Text($0).tag($0) }
                             }
-                            if let c = s.cost, c > 0 {
-                                Text(String(format: "$%.3f", c)).font(.caption2).foregroundStyle(.secondary)
-                            }
+                        } label: {
+                            Label(folderFilter, systemImage: "folder").labelStyle(.titleAndIcon).font(.caption)
                         }
-                        .tag(s.id)
                     }
                 }
             }
+            .searchable(text: $search, prompt: "搜索标题或目录")
+            .refreshable { store.refreshSessions() }
             .navigationTitle("Claude Remote")
             .toolbar {
                 ToolbarItem { Button { store.newSession() } label: { Image(systemName: "square.and.pencil") } }
@@ -49,6 +77,7 @@ struct RootView: View {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
+            .onChange(of: store.activeHostID) { _, _ in folderFilter = "全部"; search = "" }
         } detail: {
             if let sid = store.selected {
                 ChatView(sid: sid)
@@ -61,6 +90,26 @@ struct RootView: View {
             PermissionSheet(req: p)
         }
         .onAppear { if store.token.isEmpty { showSettings = true } }
+    }
+}
+
+struct SessionRow: View {
+    let s: Session
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if s.busy { ProgressView().controlSize(.mini) }
+                Text(s.title).lineLimit(2)
+            }
+            HStack(spacing: 8) {
+                Label(s.folder, systemImage: "folder").lineLimit(1)
+                if let d = s.lastModified { Text(d, format: .relative(presentation: .named)) }
+                if let c = s.cost, c > 0 { Text(String(format: "$%.3f", c)) }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -143,6 +192,46 @@ struct ChatView: View {
         }
         .navigationTitle(store.sessions.first { $0.id == sid }?.title ?? "会话")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItemGroup(placement: .topBarTrailing) { OptionsMenu() } }
+        .overlay {
+            if store.loadingHistory && (store.events[sid] ?? []).isEmpty { ProgressView("读取历史…") }
+        }
+    }
+}
+
+struct OptionsMenu: View {
+    @EnvironmentObject var store: Store
+    @State private var mode: String = "auto"
+    @State private var model: String = "sonnet"
+
+    var body: some View {
+        let s = store.current
+        return Group {
+            Menu {
+                Picker("模式", selection: $mode) {
+                    ForEach(store.modes) { m in Text(m.label).tag(m.id) }
+                }
+                .onChange(of: mode) { _, new in store.setMode(new) }
+            } label: {
+                Label(store.modeLabel(mode), systemImage: "bolt").labelStyle(.titleAndIcon)
+            }
+            Menu {
+                Picker("模型", selection: $model) {
+                    ForEach(store.models, id: \.self) { Text($0).tag($0) }
+                }
+                .onChange(of: model) { _, new in store.setModel(new) }
+            } label: {
+                Label(model, systemImage: "cpu").labelStyle(.titleAndIcon)
+            }
+        }
+        .onAppear {
+            if let m = s?.mode { mode = m }
+            if let o = s?.model { model = o }
+        }
+        .onChange(of: s?.id) { _, _ in
+            if let m = s?.mode { mode = m }
+            if let o = s?.model { model = o }
+        }
     }
 }
 

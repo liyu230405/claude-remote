@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -30,9 +31,65 @@ TOKEN = os.environ.get("CR_TOKEN", "")
 WORKDIR = Path(os.environ.get("CR_WORKDIR", str(Path.home() / "claude-work"))).expanduser()
 FAKE = os.environ.get("CR_FAKE") == "1"
 SHUTDOWN_ON_UNPLUG = os.environ.get("CR_SHUTDOWN_ON_UNPLUG") == "1"
-# 只读工具自动放行；其余（Bash、Write、Edit 等）都要在 App 上批准
+# 任何模式下都自动放行的只读工具
 AUTO_ALLOW = {"Read", "Glob", "Grep", "LS", "TodoWrite"}
 MAX_TEXT = 4000
+
+# App 里可选的模式。auto 是本项目自己的规则（不是 SDK 的分类器模式，中转站未必支持）：
+# 编辑文件和普通命令直接执行，只有下面 DANGER 匹配到的命令才弹窗。
+MODES = {
+    "auto": "自动（仅危险命令询问）",
+    "default": "每步询问",
+    "acceptEdits": "自动改文件，命令询问",
+    "plan": "只规划不执行",
+    "bypass": "全部放行",
+}
+_SDK_MODE = {"auto": "acceptEdits", "default": "default", "acceptEdits": "acceptEdits",
+             "plan": "plan", "bypass": "bypassPermissions"}
+DEFAULT_MODE = os.environ.get("CR_DEFAULT_MODE", "auto")
+
+
+def sdk_mode(mode: str) -> str:
+    return _SDK_MODE.get(mode, "default")
+
+
+DANGER = re.compile(
+    r"\brm\s+(-\w*[rf]\w*\s+)+|\brmdir\b|\bdel\s+/[sq]|\brd\s+/s|Remove-Item.*-Recurse|\bformat\s+[a-z]:"
+    r"|\bmkfs|\bdd\s+if=|\bshutdown\b|\breboot\b|\bgit\s+push\b.*(-f\b|--force)|\bgit\s+reset\s+--hard"
+    r"|\bgit\s+clean\s+-\w*f|\b(curl|wget|iwr|Invoke-WebRequest)\b[^|]*\|\s*(sh|bash|iex|python)"
+    r"|\bsudo\b|\bchmod\s+-R|\bchown\s+-R|\bkill(all)?\s+-9|\btaskkill\b|>\s*/dev/sd|\bdrop\s+(table|database)\b",
+    re.IGNORECASE)
+
+
+def is_dangerous(tool: str, tool_input: dict) -> bool:
+    if tool in ("Bash", "PowerShell"):
+        return bool(DANGER.search(str(tool_input.get("command", ""))))
+    # 写到工作目录以外的敏感位置也问一下
+    path = str(tool_input.get("file_path") or tool_input.get("path") or "")
+    return any(s in path.replace("\\", "/") for s in ("/.ssh/", "/.claude/", "/etc/", "/Windows/System32"))
+
+
+def _models() -> dict:
+    """App 里可选的模型：别名 → 实际模型名。实际名取自 settings.json 的 ANTHROPIC_DEFAULT_*_MODEL（中转站命名）。"""
+    env = {**settings_env_file(), **os.environ}
+    out = {}
+    for alias in ("opus", "sonnet", "haiku"):
+        out[alias] = env.get(f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL") or alias
+    return out
+
+
+def settings_env_file() -> dict:
+    try:
+        env = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8")).get("env") or {}
+        return {k: str(v) for k, v in env.items()}
+    except Exception:
+        return {}
+
+
+MODELS = _models()
+DEFAULT_MODEL = os.environ.get("CR_DEFAULT_MODEL", "sonnet")
+if DEFAULT_MODEL not in MODELS:
+    DEFAULT_MODEL = "sonnet"
 
 clients: set[WebSocket] = set()
 lives: dict[str, "Live"] = {}
@@ -114,11 +171,16 @@ async def status_loop():
 class Live:
     """一个正在内存里的会话：持有 SDK 客户端、事件日志（供重连回放）、忙闲状态。"""
 
-    def __init__(self, sid: str, resume: str | None = None, title: str = "新会话"):
+    def __init__(self, sid: str, resume: str | None = None, title: str = "新会话",
+                 cwd: str | None = None, mode: str | None = None, model: str | None = None):
         self.sid = sid
         self.sdk_id = resume
         self.seen_ids: set[str] = {resume} if resume else set()
         self.title = title
+        # 续聊历史会话时用它原来的目录，否则 resume 找不到会话文件
+        self.cwd = cwd if cwd and Path(cwd).is_dir() else str(WORKDIR)
+        self.mode = mode if mode in MODES else DEFAULT_MODE
+        self.model = model if model in MODELS else DEFAULT_MODEL
         self.events: list[dict] = []
         self.busy = False
         self.client: sdk.ClaudeSDKClient | None = None
@@ -134,10 +196,27 @@ class Live:
 
     def summary(self):
         return {"sid": self.sid, "sdk_id": self.sdk_id, "title": self.title, "busy": self.busy,
-                "cost": round(self.cost, 4), "tokens": self.tokens, "live": True}
+                "cost": round(self.cost, 4), "tokens": self.tokens, "live": True,
+                "cwd": self.cwd, "mode": self.mode, "model": self.model, "last_modified": time.time() * 1000}
+
+    async def set_options(self, mode: str | None, model: str | None):
+        """切换模式/模型：空闲时立即生效；回合进行中也可调用，SDK 从下一步起生效。"""
+        if mode and mode in MODES and mode != self.mode:
+            self.mode = mode
+            if self.client:
+                await self.client.set_permission_mode(sdk_mode(mode))
+        if model and model in MODELS and model != self.model:
+            self.model = model
+            if self.client:
+                await self.client.set_model(MODELS[model])
+        await self.emit({"type": "system", "text": f"模式 {MODES[self.mode]} · 模型 {self.model}"})
+        await broadcast({"type": "session_update", **self.summary()})
 
     async def can_use_tool(self, tool, tool_input, ctx):
-        if tool in AUTO_ALLOW:
+        # 只有 SDK 判定需要询问时才会走到这里；按当前模式决定是否打扰用户
+        if tool in AUTO_ALLOW or self.mode == "bypass":
+            return sdk.PermissionResultAllow()
+        if self.mode == "auto" and not is_dangerous(tool, tool_input):
             return sdk.PermissionResultAllow()
         pid = uuid.uuid4().hex[:12]
         fut = asyncio.get_running_loop().create_future()
@@ -160,13 +239,13 @@ class Live:
         if self.client:
             return
         opts = sdk.ClaudeAgentOptions(
-            cwd=str(WORKDIR), resume=self.sdk_id, include_partial_messages=True,
-            can_use_tool=self.can_use_tool, permission_mode="default",
+            cwd=self.cwd, resume=self.sdk_id, include_partial_messages=True,
+            can_use_tool=self.can_use_tool, permission_mode=sdk_mode(self.mode),
             system_prompt={"type": "preset", "preset": "claude_code"},
-            # 不加载 user/project 设置：否则 permissions.defaultMode=auto 等会绕过 App 审批（实测）。
+            # 不加载 user/project 设置：否则 settings 里的 permissions 会绕过 App 的模式控制（实测）。
             # 中转凭据和模型名由 settings_env() 显式注入。
             setting_sources=[], env=settings_env(),
-            model=os.environ.get("CR_MODEL") or None)
+            model=MODELS[self.model])
         self.client = sdk.ClaudeSDKClient(options=opts)
         await self.client.connect()
 
@@ -285,13 +364,26 @@ async def fake_turn(live: Live, text: str):
     await live.emit({"type": "result", "error": False, "turns": 2, "cost": 0.0, "duration_ms": 1200, "text": ""})
 
 
+HISTORY_LIMIT = 400  # 打开很长的历史会话时只取最后这么多条消息，避免一次推几 MB 到 iPad
+
+
+def _is_noise(text: str) -> bool:
+    """跳过 CLI 注入的系统提醒、命令回显等，不当成用户发言显示。"""
+    t = text.lstrip()
+    return t.startswith(("<system-reminder>", "<command-", "<local-command", "Caveat:", "<user-prompt-submit-hook>"))
+
+
 def history_events(sdk_id: str, sid: str) -> list[dict]:
-    """从磁盘上的 SDK 会话记录重建事件（daemon 重启/断电后回看历史用）。"""
+    """从磁盘上的 SDK 会话记录重建事件。不限目录：本机任何 Claude Code 会话都能读（含终端/桌面版里开的）。"""
     out = []
     try:
-        msgs = sdk.get_session_messages(sdk_id, directory=str(WORKDIR))
+        msgs = sdk.get_session_messages(sdk_id)
     except Exception as e:
         return [{"sid": sid, "type": "error", "text": f"读取历史失败：{e}"}]
+    if len(msgs) > HISTORY_LIMIT:
+        out.append({"sid": sid, "type": "notice",
+                    "text": f"这个会话共 {len(msgs)} 条消息，只显示最后 {HISTORY_LIMIT} 条"})
+        msgs = msgs[-HISTORY_LIMIT:]
     for m in msgs:
         if m.parent_tool_use_id:
             continue
@@ -299,10 +391,11 @@ def history_events(sdk_id: str, sid: str) -> list[dict]:
         content = body.get("content")
         if m.type == "user":
             if isinstance(content, str):
-                out.append({"sid": sid, "type": "user", "text": content})
+                if not _is_noise(content):
+                    out.append({"sid": sid, "type": "user", "text": content})
             elif isinstance(content, list):
                 for b in content:
-                    if b.get("type") == "text":
+                    if b.get("type") == "text" and not _is_noise(b.get("text", "")):
                         out.append({"sid": sid, "type": "user", "text": b.get("text", "")})
                     elif b.get("type") == "tool_result":
                         out.append({"sid": sid, "type": "tool_result", "id": b.get("tool_use_id"),
@@ -317,20 +410,26 @@ def history_events(sdk_id: str, sid: str) -> list[dict]:
     return out
 
 
-def session_list():
+disk_meta: dict[str, dict] = {}  # session_id → {cwd, title}，续聊时用
+
+
+def session_list(limit: int = 200):
+    """本机所有 Claude Code 会话（不限目录），加上内存里正在跑的，按最近活动排序。"""
     rows = {v.sdk_id or v.sid: v.summary() for v in lives.values()}
     seen = set().union(*(v.seen_ids for v in lives.values())) if lives else set()
     if not FAKE:
         try:
-            for s in sdk.list_sessions(directory=str(WORKDIR), limit=50):
+            for s in sdk.list_sessions(limit=limit):
+                title = s.custom_title or s.summary or (s.first_prompt or "")[:60] or "会话"
+                disk_meta[s.session_id] = {"cwd": s.cwd, "title": title}
                 if s.session_id in rows or s.session_id in seen:
                     continue
                 rows[s.session_id] = {"sid": s.session_id, "sdk_id": s.session_id, "live": False, "busy": False,
-                                      "title": s.custom_title or s.summary or (s.first_prompt or "")[:40] or "会话",
-                                      "cost": None, "tokens": None, "last_modified": s.last_modified}
-        except Exception:
-            pass
-    return list(rows.values())
+                                      "title": title, "cwd": s.cwd, "cost": None, "tokens": None,
+                                      "last_modified": s.last_modified, "size": s.file_size}
+        except Exception as e:
+            print("list_sessions 失败:", e)
+    return sorted(rows.values(), key=lambda r: r.get("last_modified") or 0, reverse=True)
 
 
 def get_live(sid: str) -> Live:
@@ -339,7 +438,8 @@ def get_live(sid: str) -> Live:
     for v in lives.values():
         if v.sdk_id == sid or sid in v.seen_ids:
             return v
-    v = Live(sid, resume=None if FAKE else sid, title="恢复的会话")
+    meta = disk_meta.get(sid, {})
+    v = Live(sid, resume=None if FAKE else sid, title=meta.get("title", "恢复的会话"), cwd=meta.get("cwd"))
     lives[sid] = v
     return v
 
@@ -381,29 +481,38 @@ async def ws_endpoint(ws: WebSocket):
         return
     await ws.accept()
     clients.add(ws)
-    await ws.send_text(json.dumps({"type": "hello", "workdir": str(WORKDIR), "sessions": session_list(),
-                                   "pending": list(pending_info.values())}, ensure_ascii=False, default=str))
+    sessions = await asyncio.to_thread(session_list)
+    await ws.send_text(json.dumps({"type": "hello", "workdir": str(WORKDIR), "sessions": sessions,
+                                   "pending": list(pending_info.values()),
+                                   "modes": [{"id": k, "label": v} for k, v in MODES.items()],
+                                   "models": list(MODELS.keys()),
+                                   "default_mode": DEFAULT_MODE, "default_model": DEFAULT_MODEL},
+                                  ensure_ascii=False, default=str))
     try:
         while True:
             msg = json.loads(await ws.receive_text())
             t = msg.get("type")
             if t == "new_session":
                 sid = uuid.uuid4().hex[:12]
-                lives[sid] = Live(sid)
+                lives[sid] = Live(sid, mode=msg.get("mode"), model=msg.get("model"))
                 await broadcast({"type": "session_update", **lives[sid].summary()})
                 await ws.send_text(json.dumps({"type": "session_created", "sid": sid}))
             elif t == "list_sessions":
-                await ws.send_text(json.dumps({"type": "sessions", "sessions": session_list()}, default=str))
+                rows = await asyncio.to_thread(session_list)
+                await ws.send_text(json.dumps({"type": "sessions", "sessions": rows}, ensure_ascii=False, default=str))
             elif t == "open":
                 sid = msg["sid"]
-                if sid in lives and lives[sid].events:
-                    evs = lives[sid].events
+                live = next((v for v in lives.values() if v.sid == sid or sid in v.seen_ids), None)
+                if live and live.events:
+                    evs = live.events
                 elif not FAKE:
                     evs = await asyncio.to_thread(history_events, sid, sid)
                 else:
                     evs = []
                 await ws.send_text(json.dumps({"type": "history", "sid": sid, "events": evs},
                                               ensure_ascii=False, default=str))
+            elif t == "set_options":
+                await get_live(msg["sid"]).set_options(msg.get("mode"), msg.get("model"))
             elif t == "send":
                 await get_live(msg["sid"]).send(msg["text"])
             elif t == "permission":

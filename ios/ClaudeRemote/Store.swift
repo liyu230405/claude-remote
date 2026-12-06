@@ -7,6 +7,21 @@ struct Session: Identifiable, Hashable {
     var busy: Bool
     var live: Bool
     var cost: Double?
+    var cwd: String?
+    var mode: String?
+    var model: String?
+    var lastModified: Date?
+
+    /// 目录名最后一段，用于在列表里分组/提示
+    var folder: String {
+        guard let c = cwd, !c.isEmpty else { return "（未知目录）" }
+        return (c as NSString).lastPathComponent
+    }
+}
+
+struct ModeOption: Identifiable, Hashable {
+    var id: String
+    var label: String
 }
 
 struct Event: Identifiable {
@@ -59,11 +74,13 @@ final class Store: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
+        // 迁移旧版单主机设置
         if let data = d.data(forKey: "hosts"), let h = try? JSONDecoder().decode([HostConfig].self, from: data) {
             hosts = h
         } else if let a = d.string(forKey: "host"), let t = d.string(forKey: "token"), !t.isEmpty {
-            hosts = [HostConfig(name: "Mac", address: a, token: t)]  // 迁移旧版单主机设置
+            hosts = [HostConfig(name: a.contains("100.") ? "Mac" : "游戏本", address: a, token: t)]
         }
+        // 恢复当前主机选择
         if let s = d.string(forKey: "activeHost"), let u = UUID(uuidString: s), hosts.contains(where: { $0.id == u }) {
             activeHostID = u
         } else {
@@ -93,6 +110,13 @@ final class Store: ObservableObject {
     @Published var permissions: [PermissionReq] = []
     @Published var status = MachineStatus()
     @Published var selected: String?
+    @Published var modes: [ModeOption] = []
+    @Published var models: [String] = []
+    @Published var defaultMode = "auto"
+    @Published var defaultModel = "sonnet"
+    @Published var loadingHistory = false
+
+    var current: Session? { sessions.first { $0.id == selected } }
 
     private var task: URLSessionWebSocketTask?
     private var reconnectWork: Task<Void, Never>?
@@ -161,11 +185,28 @@ final class Store: ObservableObject {
     }
     // MARK: - 用户操作
 
-    func newSession() { send(["type": "new_session"]) }
+    func newSession() { send(["type": "new_session", "mode": defaultMode, "model": defaultModel]) }
+
+    func refreshSessions() { send(["type": "list_sessions"]) }
 
     func open(_ sid: String) {
         selected = sid
+        if events[sid] == nil { loadingHistory = true }
         send(["type": "open", "sid": sid])
+    }
+
+    func setMode(_ mode: String) {
+        guard let sid = selected else { return }
+        send(["type": "set_options", "sid": sid, "mode": mode])
+    }
+
+    func setModel(_ model: String) {
+        guard let sid = selected else { return }
+        send(["type": "set_options", "sid": sid, "model": model])
+    }
+
+    func modeLabel(_ id: String?) -> String {
+        modes.first { $0.id == id }?.label ?? (id ?? "")
     }
 
     func sendText(_ text: String) {
@@ -192,8 +233,12 @@ final class Store: ObservableObject {
 
     private func toSession(_ o: [String: Any]) -> Session? {
         guard let sid = o["sid"] as? String else { return nil }
+        var date: Date?
+        if let ms = o["last_modified"] as? Double { date = Date(timeIntervalSince1970: ms / 1000) }
         return Session(id: sid, title: (o["title"] as? String) ?? "会话", busy: (o["busy"] as? Bool) ?? false,
-                       live: (o["live"] as? Bool) ?? false, cost: o["cost"] as? Double)
+                       live: (o["live"] as? Bool) ?? false, cost: o["cost"] as? Double,
+                       cwd: o["cwd"] as? String, mode: o["mode"] as? String, model: o["model"] as? String,
+                       lastModified: date)
     }
 
     private func toEvent(_ o: [String: Any]) -> Event {
@@ -203,7 +248,11 @@ final class Store: ObservableObject {
     }
 
     private func upsert(_ s: Session) {
-        if let i = sessions.firstIndex(where: { $0.id == s.id }) { sessions[i] = s } else { sessions.insert(s, at: 0) }
+        if let i = sessions.firstIndex(where: { $0.id == s.id }) {
+            sessions[i] = s
+        } else {
+            sessions.insert(s, at: 0)
+        }
     }
 
     private func addPermission(_ o: [String: Any]) {
@@ -217,13 +266,24 @@ final class Store: ObservableObject {
         switch type {
         case "hello":
             sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
+            modes = ((o["modes"] as? [[String: Any]]) ?? []).compactMap {
+                guard let id = $0["id"] as? String else { return nil }
+                return ModeOption(id: id, label: ($0["label"] as? String) ?? id)
+            }
+            models = (o["models"] as? [String]) ?? []
+            defaultMode = (o["default_mode"] as? String) ?? "auto"
+            defaultModel = (o["default_model"] as? String) ?? models.first ?? "sonnet"
             permissions = []
             ((o["pending"] as? [[String: Any]]) ?? []).forEach(addPermission)
             if let s = selected { open(s) }
         case "sessions":
             sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
         case "session_update":
-            if let s = toSession(o) { upsert(s) }
+            if let s = toSession(o) {
+                upsert(s)
+                // 续聊历史会话后，daemon 用 sdk_id 作为新会话的身份时，把选中项跟过去
+                if let old = o["sdk_id"] as? String, selected == old, s.id != old { selected = s.id }
+            }
         case "session_created":
             if let sid { open(sid) }
         case "history":
@@ -231,6 +291,7 @@ final class Store: ObservableObject {
                 events[sid] = ((o["events"] as? [[String: Any]]) ?? []).map(toEvent)
                 streaming[sid] = nil
             }
+            loadingHistory = false
         case "status":
             var g: String?
             if let gpu = o["gpu"] as? [String: Any] {
