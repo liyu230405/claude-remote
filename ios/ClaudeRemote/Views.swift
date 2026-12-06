@@ -1,5 +1,10 @@
 import SwiftUI
 
+// 界面依据 apple-design-skill（Apple HIG 镜像）重构。
+// 功能层（系统 Liquid Glass）：导航栏、工具栏、底部输入框。
+// 内容层（不用玻璃，用实色填充）：消息、工具卡片、会话列表、机器状态。
+// 品牌色 AccentColor（#B85A3C，白字对比约 4.6:1）只用于主要操作（发送、允许）和你自己的消息气泡。
+
 @main
 struct ClaudeRemoteApp: App {
     @StateObject private var store = Store()
@@ -17,19 +22,19 @@ struct ClaudeRemoteApp: App {
     }
 }
 
+// MARK: - 根视图：侧栏（会话）+ 详情（对话）
+
 struct RootView: View {
     @EnvironmentObject var store: Store
     @State private var showSettings = false
     @State private var search = ""
-    @State private var folderFilter = "全部"
+    @State private var folderFilter: String?
 
-    private var folders: [String] {
-        ["全部"] + Array(Set(store.sessions.map(\.folder))).sorted()
-    }
+    private var folders: [String] { Array(Set(store.sessions.map(\.folder))).sorted() }
 
     private var filtered: [Session] {
         store.sessions.filter { s in
-            (folderFilter == "全部" || s.folder == folderFilter) &&
+            (folderFilter == nil || s.folder == folderFilter) &&
             (search.isEmpty || s.title.localizedCaseInsensitiveContains(search)
                 || (s.cwd ?? "").localizedCaseInsensitiveContains(search))
         }
@@ -41,55 +46,170 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { store.selected }, set: { if let s = $0 { store.open(s) } })) {
-                Section {
-                    StatusCard()
-                }
+                Section { MachineSummary() }
                 if !running.isEmpty {
-                    Section("本次打开的会话") {
+                    Section("进行中") {
                         ForEach(running) { s in SessionRow(s: s).tag(s.id) }
                     }
                 }
-                Section {
+                Section(folderFilter.map { "历史 · \($0)" } ?? "历史") {
                     ForEach(history) { s in SessionRow(s: s).tag(s.id) }
-                    if history.isEmpty {
-                        Text(store.connected ? "没有历史会话" : "未连接").foregroundStyle(.secondary)
-                    }
-                } header: {
-                    HStack {
-                        Text("这台机器的历史会话（\(history.count)）")
-                        Spacer()
-                        Menu {
-                            Picker("目录", selection: $folderFilter) {
-                                ForEach(folders, id: \.self) { Text($0).tag($0) }
-                            }
-                        } label: {
-                            Label(folderFilter, systemImage: "folder").labelStyle(.titleAndIcon).font(.caption)
-                        }
-                    }
                 }
             }
-            .searchable(text: $search, prompt: "搜索标题或目录")
+            .listStyle(.sidebar)
+            .tint(.primary)   // 选中行用中性灰，品牌色只留给发送/允许
+            .overlay { sidebarEmptyState }
+            .searchable(text: $search, placement: .sidebar, prompt: "搜索会话")
             .refreshable { store.refreshSessions() }
-            .navigationTitle("Claude Remote")
+            .navigationTitle(store.activeHost?.name ?? "Claude Remote")
             .toolbar {
-                ToolbarItem { Button { store.newSession() } label: { Image(systemName: "square.and.pencil") } }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                ToolbarItem(placement: .topBarLeading) { HostMenu(showSettings: $showSettings) }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    folderMenu
+                    Button("新建会话", systemImage: "square.and.pencil") { store.newSession() }
+                        .disabled(!store.connected)
+                        .keyboardShortcut("n", modifiers: .command)
                 }
             }
-            .onChange(of: store.activeHostID) { _, _ in folderFilter = "全部"; search = "" }
+            .onChange(of: store.activeHostID) { _, _ in folderFilter = nil; search = "" }
         } detail: {
             if let sid = store.selected {
                 ChatView(sid: sid)
             } else {
-                ContentUnavailableView("选一个会话，或点右上角新建", systemImage: "bubble.left.and.text.bubble.right")
+                detailEmptyState
             }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .sheet(item: Binding(get: { store.permissions.first }, set: { _ in })) { p in
             PermissionSheet(req: p)
         }
-        .onAppear { if store.token.isEmpty { showSettings = true } }
+        .onAppear { if store.hosts.isEmpty { showSettings = true } }
+    }
+
+    private var folderMenu: some View {
+        Menu {
+            Button { folderFilter = nil } label: {
+                if folderFilter == nil { Label("全部目录", systemImage: "checkmark") } else { Text("全部目录") }
+            }
+            Section("目录") {
+                ForEach(folders, id: \.self) { f in
+                    Button { folderFilter = f } label: {
+                        if folderFilter == f { Label(f, systemImage: "checkmark") } else { Text(f) }
+                    }
+                }
+            }
+        } label: {
+            Label("按目录筛选", systemImage: folderFilter == nil
+                  ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        }
+        .disabled(folders.isEmpty)
+    }
+
+    @ViewBuilder private var sidebarEmptyState: some View {
+        if store.connected && filtered.isEmpty {
+            if search.isEmpty && folderFilter == nil {
+                ContentUnavailableView("还没有会话", systemImage: "bubble.left.and.text.bubble.right",
+                                       description: Text("点右上角的新建按钮开始。"))
+            } else {
+                ContentUnavailableView.search(text: search)
+            }
+        }
+    }
+
+    @ViewBuilder private var detailEmptyState: some View {
+        if store.hosts.isEmpty {
+            ContentUnavailableView {
+                Label("还没有添加主机", systemImage: "desktopcomputer")
+            } description: {
+                Text("添加游戏本或 Mac 的 Tailscale 地址和访问令牌后，就能在这里给它上面的 Claude 发指令。")
+            } actions: {
+                Button("添加主机") { showSettings = true }.buttonStyle(.glassProminent)
+            }
+        } else {
+            ContentUnavailableView {
+                Label("没有打开的会话", systemImage: "bubble.left.and.text.bubble.right")
+            } description: {
+                Text("从左侧选择一个历史会话继续，或者新建一个。")
+            } actions: {
+                Button("新建会话") { store.newSession() }
+                    .buttonStyle(.glassProminent)
+                    .disabled(!store.connected)
+            }
+        }
+    }
+}
+// MARK: - 侧栏：主机切换菜单、机器状态、会话行
+
+/// 工具栏左侧：显示当前主机，点开可切换主机或进入设置。代替原来的分段控件（主机多了放不下）。
+struct HostMenu: View {
+    @EnvironmentObject var store: Store
+    @Binding var showSettings: Bool
+
+    var body: some View {
+        Menu {
+            Section("主机") {
+                ForEach(store.hosts) { h in
+                    Button { store.switchTo(h.id) } label: {
+                        if h.id == store.activeHost?.id {
+                            Label(h.name, systemImage: "checkmark")
+                        } else {
+                            Text(h.name)
+                        }
+                        Text(h.address)
+                    }
+                }
+            }
+            Button("设置…", systemImage: "gearshape") { showSettings = true }
+        } label: {
+            Label("主机", systemImage: store.connected ? "desktopcomputer" : "desktopcomputer.trianglebadge.exclamationmark")
+        }
+        .accessibilityLabel("主机：\(store.activeHost?.name ?? "未设置")")
+    }
+}
+
+/// 侧栏顶部的机器状态。属于内容层，用普通列表行，不加玻璃。
+struct MachineSummary: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: store.connected ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(store.connected ? Color.green : Color.red)
+                    .accessibilityHidden(true)
+                Text(store.connected ? (store.status.host.isEmpty ? "已连接" : store.status.host) : "未连接")
+                    .font(.headline)
+                    .lineLimit(1)
+                if store.status.fake {
+                    Text("假模式")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: .capsule)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            if store.connected {
+                if let g = store.status.gpu {
+                    Label(g, systemImage: "memorychip").font(.subheadline).lineLimit(2)
+                }
+                HStack(spacing: 12) {
+                    Label("\(Int(store.status.cpu))%", systemImage: "cpu").accessibilityLabel("CPU \(Int(store.status.cpu))%")
+                    Label("\(Int(store.status.ram))%", systemImage: "square.stack.3d.up").accessibilityLabel("内存 \(Int(store.status.ram))%")
+                    if let p = store.status.plugged {
+                        Label(p ? "插电" : "\(store.status.battery ?? 0)%",
+                              systemImage: p ? "powerplug.fill" : "battery.25")
+                            .foregroundStyle(p ? Color.secondary : Color.orange)
+                            .accessibilityLabel(p ? "已插电" : "电池 \(store.status.battery ?? 0)%")
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            } else if !store.lastError.isEmpty {
+                Text(store.lastError).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -97,151 +217,188 @@ struct SessionRow: View {
     let s: Session
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                if s.busy { ProgressView().controlSize(.mini) }
-                Text(s.title).lineLimit(2)
+                if s.busy {
+                    ProgressView().controlSize(.small).accessibilityLabel("运行中")
+                }
+                Text(s.title).font(.body).lineLimit(2)
             }
-            HStack(spacing: 8) {
-                Label(s.folder, systemImage: "folder").lineLimit(1)
-                if let d = s.lastModified { Text(d, format: .relative(presentation: .named)) }
-                if let c = s.cost, c > 0 { Text(String(format: "$%.3f", c)) }
+            HStack(spacing: 6) {
+                Text(s.folder).lineLimit(1).truncationMode(.middle)
+                if let d = s.lastModified {
+                    Text("·")
+                    Text(d, format: .relative(presentation: .named))
+                }
+                if let c = s.cost, c > 0 {
+                    Text("·")
+                    Text(c, format: .currency(code: "USD").precision(.fractionLength(2...3)))
+                }
             }
-            .font(.caption2).foregroundStyle(.secondary)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
     }
 }
-
-struct StatusCard: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if store.hosts.count > 1 {
-                Picker("主机", selection: Binding(get: { store.activeHost?.id }, set: { if let id = $0 { store.switchTo(id) } })) {
-                    ForEach(store.hosts) { h in Text(h.name).tag(Optional(h.id)) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.bottom, 4)
-            }
-            HStack {
-                Circle().fill(store.connected ? .green : .red).frame(width: 8, height: 8)
-                Text(store.connected ? (store.status.host.isEmpty ? "已连接" : store.status.host) : "未连接")
-                    .font(.headline)
-                if store.status.fake { Text("假模式").font(.caption).foregroundStyle(.orange) }
-            }
-            if store.connected {
-                if let g = store.status.gpu { Text(g).font(.caption) }
-                HStack(spacing: 10) {
-                    Text("CPU \(Int(store.status.cpu))%")
-                    Text("内存 \(Int(store.status.ram))%")
-                    if let p = store.status.plugged {
-                        Text(p ? "插电" : "电池 \(store.status.battery ?? 0)%").foregroundStyle(p ? Color.secondary : Color.orange)
-                    }
-                }.font(.caption).foregroundStyle(.secondary)
-            }
-            if !store.lastError.isEmpty {
-                Text(store.lastError).font(.caption2).foregroundStyle(.red).lineLimit(3)
-            }
-        }
-    }
-}
+// MARK: - 对话
 
 struct ChatView: View {
     @EnvironmentObject var store: Store
     let sid: String
     @State private var draft = ""
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var busy: Bool { store.sessions.first { $0.id == sid }?.busy ?? false }
+    private var session: Session? { store.sessions.first { $0.id == sid } }
+    private var busy: Bool { session?.busy ?? false }
+    private var canSend: Bool {
+        store.connected && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(store.events[sid] ?? []) { e in EventRow(e: e) }
-                        if let s = store.streaming[sid], !s.isEmpty {
-                            Text(s).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                        }
-                        Color.clear.frame(height: 1).id("bottom")
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(store.events[sid] ?? []) { e in EventRow(e: e) }
+                    if let s = store.streaming[sid], !s.isEmpty {
+                        Text(s).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
-                    .padding()
+                    Color.clear.frame(height: 1).id("bottom")
                 }
-                .onChange(of: store.events[sid]?.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
-                .onChange(of: store.streaming[sid]) { _, _ in proxy.scrollTo("bottom") }
+                .frame(maxWidth: 820)          // 横屏 iPad 上把正文行宽控制在舒适范围
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             }
-            Divider()
-            HStack(alignment: .bottom) {
-                TextField("告诉游戏本上的 Claude 做什么…", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focused)
-                if busy {
-                    Button(role: .destructive) { store.interrupt() } label: {
-                        Image(systemName: "stop.circle.fill").font(.title)
-                    }
-                } else {
-                    Button {
-                        store.sendText(draft); draft = ""
-                    } label: { Image(systemName: "arrow.up.circle.fill").font(.title) }
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.connected)
-                }
-            }
-            .padding()
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: store.events[sid]?.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
+            .onChange(of: store.streaming[sid]) { _, _ in proxy.scrollTo("bottom") }
         }
-        .navigationTitle(store.sessions.first { $0.id == sid }?.title ?? "会话")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItemGroup(placement: .topBarTrailing) { OptionsMenu() } }
         .overlay {
-            if store.loadingHistory && (store.events[sid] ?? []).isEmpty { ProgressView("读取历史…") }
+            if store.loadingHistory && (store.events[sid] ?? []).isEmpty {
+                ProgressView("正在读取历史…")
+            }
         }
+        .safeAreaInset(edge: .bottom) {
+            composer
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
+        }
+        .navigationTitle(session?.title ?? "会话")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { OptionsMenu() }
+        }
+    }
+
+    /// 功能层：一个玻璃容器里放输入框和发送/停止按钮。
+    /// 按 skill 的 Chat 示例用 safeAreaInset 而不是 safeAreaBar（后者 @FocusState 有已知问题）。
+    private var composer: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("给 Claude 发消息", text: $draft, axis: .vertical)
+                    .lineLimit(1...8)
+                    .focused($focused)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 48)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                    .onSubmit(send)
+
+                if busy {
+                    Button(action: store.interrupt) {
+                        Image(systemName: "stop.fill")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 48, height: 48)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .tint(.primary)
+                    .accessibilityLabel("停止")
+                    .keyboardShortcut(".", modifiers: .command)
+                } else {
+                    Button(action: send) {
+                        Image(systemName: "arrow.up")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 48, height: 48)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
+                    .disabled(!canSend)
+                    .accessibilityLabel("发送")
+                    .keyboardShortcut(.return, modifiers: .command)
+                }
+            }
+        }
+        .animation(reduceMotion ? .smooth : .snappy, value: busy)
+    }
+
+    private func send() {
+        guard canSend else { return }
+        store.sendText(draft)
+        draft = ""
     }
 }
 
-/// 模式 / 模型 / effort 三个菜单，样式参照 Claude Code：选中项打勾，带说明。
-/// 用 Button 而不是 Picker：Picker 放在 toolbar 的 Menu 里时，在 iPad 上点了不回写（实测问题）。
+/// 模式 / 模型 / 思考强度。一个工具栏菜单，选中项打勾，带说明（参照 Claude Code 的样式）。
+/// 用 Button 而不是 Picker：Picker 放在工具栏 Menu 里时 iPad 上点了不回写（实测）。
 struct OptionsMenu: View {
     @EnvironmentObject var store: Store
 
     var body: some View {
         Menu {
-            Section("Mode") {
+            Section("模式") {
                 ForEach(store.modes) { m in
                     Button { store.setMode(m.id) } label: {
                         if m.id == store.currentMode { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
-                        Text(m.desc)
+                        if !m.desc.isEmpty { Text(m.desc) }
                     }
                     .accessibilityIdentifier("mode-\(m.id)")
                 }
             }
-        } label: {
-            Label(store.modeLabel(store.currentMode), systemImage: "bolt.shield").labelStyle(.titleAndIcon)
-        }
-        .accessibilityIdentifier("modeMenu")
-        Menu {
-            Section("Model") {
+            Section("模型") {
                 ForEach(store.models, id: \.self) { m in
                     Button { store.setModel(m) } label: {
-                        if m == store.currentModel { Label(m, systemImage: "checkmark") } else { Text(m) }
+                        if m == store.currentModel { Label(m.capitalized, systemImage: "checkmark") } else { Text(m.capitalized) }
                     }
                     .accessibilityIdentifier("model-\(m)")
                 }
             }
-            Section("Effort") {
+            Section("思考强度") {
                 ForEach(store.efforts, id: \.self) { e in
                     Button { store.setEffort(e) } label: {
-                        if e == store.currentEffort { Label(e, systemImage: "checkmark") } else { Text(e) }
+                        if e == store.currentEffort { Label(effortLabel(e), systemImage: "checkmark") } else { Text(effortLabel(e)) }
                     }
                     .accessibilityIdentifier("effort-\(e)")
                 }
             }
         } label: {
-            Label("\(store.currentModel) · \(store.currentEffort)", systemImage: "cpu").labelStyle(.titleAndIcon)
+            // 工具栏会把 Label 折成只剩图标，所以用 HStack 让当前模式和模型一直可见
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3")
+                Text("\(store.modeLabel(store.currentMode)) · \(store.currentModel.capitalized)")
+            }
+            .font(.subheadline.weight(.medium))
         }
-        .accessibilityIdentifier("modelMenu")
+        .accessibilityLabel("模式 \(store.modeLabel(store.currentMode))，模型 \(store.currentModel)")
+        .accessibilityIdentifier("optionsMenu")
+    }
+
+    private func effortLabel(_ e: String) -> String {
+        switch e {
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh": return "很高"
+        case "max": return "最高"
+        default: return e
+        }
     }
 }
+// MARK: - 消息与工具调用（内容层，实色填充）
 
 struct EventRow: View {
     let e: Event
@@ -251,45 +408,93 @@ struct EventRow: View {
         switch e.type {
         case "user":
             HStack {
-                Spacer(minLength: 60)
-                Text(e.text).padding(10).background(Color.accentColor.opacity(0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 12)).textSelection(.enabled)
+                Spacer(minLength: 80)
+                Text(e.text)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .foregroundStyle(.white)
+                    .background(Color.accentColor, in: .rect(cornerRadius: 18))
+                    .textSelection(.enabled)
             }
         case "assistant_text":
-            Text(LocalizedStringKey(e.text)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            Text(LocalizedStringKey(e.text))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         case "thinking":
-            DisclosureGroup("思考") { Text(e.text).font(.caption).foregroundStyle(.secondary) }
-                .font(.caption)
-        case "tool_use":
             DisclosureGroup(isExpanded: $expanded) {
-                Text(e.input).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                Text(e.text).font(.callout).foregroundStyle(.secondary).padding(.top, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
-                Label(e.tool, systemImage: "wrench.and.screwdriver").font(.callout.weight(.medium))
+                Label("思考过程", systemImage: "brain").font(.subheadline).foregroundStyle(.secondary)
             }
-            .padding(8).background(Color.secondary.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 8))
+        case "tool_use":
+            ToolCard(title: e.tool, symbol: symbol(for: e.tool), detail: e.input, expanded: $expanded)
         case "tool_result":
-            DisclosureGroup {
-                Text(e.text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            DisclosureGroup(isExpanded: $expanded) {
+                Text(e.text).font(.callout.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
             } label: {
-                Label(e.isError ? "结果（出错）" : "结果", systemImage: e.isError ? "xmark.octagon" : "checkmark.circle")
-                    .font(.caption).foregroundStyle(e.isError ? .red : .secondary)
+                Label(e.isError ? "结果出错" : "结果",
+                      systemImage: e.isError ? "exclamationmark.triangle.fill" : "checkmark.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(e.isError ? Color.red : Color.secondary)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 12)
         case "result":
-            HStack {
+            HStack(spacing: 6) {
                 Spacer()
-                Text(e.isError ? "回合出错 \(e.text)" : "完成" + (e.cost.map { String(format: " · $%.4f", $0) } ?? ""))
-                    .font(.caption2).foregroundStyle(e.isError ? .red : .secondary)
+                Image(systemName: e.isError ? "exclamationmark.triangle.fill" : "checkmark")
+                Text(e.isError ? "这一轮出错了 \(e.text)" : "完成")
+                if !e.isError, let c = e.cost {
+                    Text(c, format: .currency(code: "USD").precision(.fractionLength(3...4)))
+                }
             }
+            .font(.footnote)
+            .foregroundStyle(e.isError ? Color.red : Color.secondary)
         case "error":
-            Text("错误：\(e.text)").font(.caption).foregroundStyle(.red)
+            Label(e.text, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout).foregroundStyle(.red)
         default:
-            Text(e.text).font(.caption).foregroundStyle(.secondary)
+            Text(e.text).font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    private func symbol(for tool: String) -> String {
+        switch tool {
+        case "Bash", "PowerShell": return "terminal"
+        case "Read": return "doc.text"
+        case "Write": return "square.and.pencil"
+        case "Edit", "MultiEdit": return "pencil"
+        case "Glob", "Grep": return "magnifyingglass"
+        case "WebFetch", "WebSearch": return "globe"
+        case "Task", "Agent": return "person.2"
+        default: return "wrench.and.screwdriver"
         }
     }
 }
+
+/// 工具调用卡片：内容层用系统次级背景实色，不用玻璃（HIG：玻璃只给浮动控件）。
+struct ToolCard: View {
+    let title: String
+    let symbol: String
+    let detail: String
+    @Binding var expanded: Bool
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            Text(detail).font(.callout.monospaced()).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+        } label: {
+            Label(title, systemImage: symbol).font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .tint(.secondary)
+        .padding(12)
+        .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 14))
+    }
+}
+
+// MARK: - 审批
 
 struct PermissionSheet: View {
     @EnvironmentObject var store: Store
@@ -298,31 +503,44 @@ struct PermissionSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Claude 想运行 **\(req.tool)**")
-                        .font(.title3)
-                    Text(req.input).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        .padding().frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.1)).clipShape(RoundedRectangle(cornerRadius: 8))
-                    if store.permissions.count > 1 {
-                        Text("还有 \(store.permissions.count - 1) 个请求在等待").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 16) {
+                    Label {
+                        Text("Claude 想运行 \(req.tool)").font(.title3.weight(.semibold))
+                    } icon: {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                     }
-                }.padding()
+                    Text(req.input)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground), in: .rect(cornerRadius: 12))
+                    if store.permissions.count > 1 {
+                        Text("还有 \(store.permissions.count - 1) 个请求在等待")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(20)
             }
-            .navigationTitle("需要批准").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("需要你批准")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("拒绝", role: .destructive) { store.answer(req, allow: false) }
+                    Button("拒绝") { store.answer(req, allow: false) }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("允许") { store.answer(req, allow: true) }
+                        .buttonStyle(.glassProminent)
                 }
             }
         }
+        // 不能滑走：滑走等于既没允许也没拒绝，Claude 会一直卡住
         .interactiveDismissDisabled()
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
+// MARK: - 设置
 
 struct SettingsView: View {
     @EnvironmentObject var store: Store
@@ -334,46 +552,67 @@ struct SettingsView: View {
             Form {
                 Section {
                     ForEach(store.hosts) { h in
-                        HStack {
-                            Image(systemName: h.id == store.activeHost?.id ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(h.id == store.activeHost?.id ? Color.accentColor : .secondary)
-                            VStack(alignment: .leading) {
-                                Text(h.name)
-                                Text(h.address).font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            store.switchTo(h.id)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(h.name).foregroundStyle(.primary)
+                                    Text(h.address).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if h.id == store.activeHost?.id {
+                                    Image(systemName: "checkmark").foregroundStyle(.tint).fontWeight(.semibold)
+                                        .accessibilityLabel("当前主机")
+                                }
                             }
-                            Spacer()
-                            Button("编辑") { editing = h }.buttonStyle(.borderless)
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture { store.switchTo(h.id); dismiss() }
-                    }
-                    .onDelete { idx in
-                        let removed = idx.map { store.hosts[$0].id }
-                        store.hosts.remove(atOffsets: idx)
-                        if let a = store.activeHostID, removed.contains(a) {
-                            store.disconnect(); store.activeHostID = store.hosts.first?.id
+                        .swipeActions {
+                            Button("删除", role: .destructive) { delete(h) }
+                            Button("编辑") { editing = h }.tint(.gray)
+                        }
+                        .contextMenu {
+                            Button("编辑", systemImage: "pencil") { editing = h }
+                            Button("删除", systemImage: "trash", role: .destructive) { delete(h) }
                         }
                     }
-                    Button { editing = HostConfig(name: "", address: "", token: "") } label: {
-                        Label("添加主机", systemImage: "plus")
+                    Button("添加主机", systemImage: "plus") {
+                        editing = HostConfig(name: "", address: "", token: "")
                     }
                 } header: {
-                    Text("主机（点一下切换）")
+                    Text("主机")
                 } footer: {
-                    Text("地址填 Tailscale IP:端口，例如 100.x.y.z:8765；令牌是那台机器 daemon 的 CR_TOKEN。")
+                    Text("地址是那台机器的 Tailscale IP 加端口，例如 100.x.y.z:8765。令牌是它 daemon 的 CR_TOKEN。左滑可以编辑或删除。")
                 }
-                Section {
+
+                Section("连接") {
+                    LabeledContent("状态", value: store.connected ? "已连接" : "未连接")
                     if store.connected {
-                        Button("断开", role: .destructive) { store.disconnect() }
+                        Button("断开连接", role: .destructive) { store.disconnect() }
                     } else {
-                        Button("重新连接") { store.connect(); dismiss() }.disabled(store.activeHost == nil)
+                        Button("重新连接") { store.connect() }.disabled(store.activeHost == nil)
+                    }
+                    if !store.lastError.isEmpty {
+                        Text(store.lastError).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if !store.lastError.isEmpty { Section { Text(store.lastError).foregroundStyle(.red) } }
             }
             .navigationTitle("设置")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
             .sheet(item: $editing) { h in HostEditor(host: h) }
+        }
+    }
+
+    private func delete(_ h: HostConfig) {
+        let wasActive = h.id == store.activeHostID
+        store.hosts.removeAll { $0.id == h.id }
+        if wasActive {
+            store.disconnect()
+            store.activeHostID = store.hosts.first?.id
+            if store.activeHostID != nil { store.connect() }
         }
     }
 }
@@ -383,31 +622,45 @@ struct HostEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var host: HostConfig
 
+    private var isNew: Bool { !store.hosts.contains { $0.id == host.id } }
+    private var valid: Bool { !host.name.isEmpty && !host.address.isEmpty && !host.token.isEmpty }
+
     var body: some View {
         NavigationStack {
             Form {
-                TextField("名称（如 游戏本 / Mac）", text: $host.name)
-                TextField("100.x.x.x:8765", text: $host.address)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                SecureField("访问令牌", text: $host.token)
+                Section {
+                    TextField("名称", text: $host.name, prompt: Text("游戏本"))
+                    TextField("地址", text: $host.address, prompt: Text("100.x.y.z:8765"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    SecureField("访问令牌", text: $host.token, prompt: Text("daemon 的 CR_TOKEN"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } footer: {
+                    Text("令牌在游戏本安装包的 token.txt 里，Mac 上在 ~/.claude-remote/token。")
+                }
             }
-            .navigationTitle(store.hosts.contains { $0.id == host.id } ? "编辑主机" : "添加主机")
+            .navigationTitle(isNew ? "添加主机" : "编辑主机")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        let isActive = host.id == store.activeHost?.id
-                        if let i = store.hosts.firstIndex(where: { $0.id == host.id }) {
-                            store.hosts[i] = host
-                        } else {
-                            store.hosts.append(host)
-                        }
-                        if store.activeHostID == nil || isActive { store.switchTo(host.id) }
-                        dismiss()
-                    }
-                    .disabled(host.name.isEmpty || host.address.isEmpty || host.token.isEmpty)
+                    Button(isNew ? "添加" : "存储") { save() }.disabled(!valid)
                 }
             }
         }
+        .interactiveDismissDisabled(valid && isNew)
+    }
+
+    private func save() {
+        let isActive = host.id == store.activeHost?.id
+        if let i = store.hosts.firstIndex(where: { $0.id == host.id }) {
+            store.hosts[i] = host
+        } else {
+            store.hosts.append(host)
+        }
+        if store.activeHostID == nil || isActive || isNew { store.switchTo(host.id) }
+        dismiss()
     }
 }

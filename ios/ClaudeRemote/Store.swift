@@ -288,6 +288,10 @@ final class Store: ObservableObject {
         switch type {
         case "hello":
             sessions = ((o["sessions"] as? [[String: Any]]) ?? []).compactMap(toSession)
+            #if DEBUG
+            // 模拟器截图测试用：启动参数 -autoOpen <sid> 直接打开会话
+            if selected == nil, let s = UserDefaults.standard.string(forKey: "autoOpen") { selected = s }
+            #endif
             modes = ((o["modes"] as? [[String: Any]]) ?? []).compactMap {
                 guard let id = $0["id"] as? String else { return nil }
                 return ModeOption(id: id, label: ($0["label"] as? String) ?? id, desc: ($0["desc"] as? String) ?? "")
