@@ -61,11 +61,24 @@ Windows 防火墙首次运行会弹窗，只勾"专用网络"。
   - 红色：更久还是没动静（约 2 分钟 / 4 分钟），或中转站接口报错正在重试（显示错误码和重试倒计时），或本机 Claude 进程已退出。
   - 判定在 daemon 里（`CR_STALL_WARN` / `CR_STALL_BAD` 秒可覆盖阈值），App 每秒本地刷新计时。
 
+## 依赖
+
+`pip install -r requirements.txt`（版本与开发时一致：claude-agent-sdk 0.2.190）。
+另外需要本机装好 Claude Code 命令行（`npm i -g @anthropic-ai/claude-code`）。
+
 ## 测试
 
-- `daemon/test_protocol.py`：鉴权、流式、审批允许/拒绝、重连回放。假模式下运行：
-  `CR_FAKE=1 CR_TOKEN=t123 python daemon/server.py`，另开窗口 `python daemon/test_protocol.py`。
-
-## 测试（每次加功能后都跑）
-
+- `daemon/test_protocol.py`：鉴权、流式、审批允许/拒绝、卡顿提示、重连回放。假模式下运行：
+  `CR_FAKE=1 CR_TOKEN=t123 python daemon/server.py`，另开窗口 `CR_TOKEN=t123 python daemon/test_protocol.py`。
+- `daemon/test_activity.py`：活动状态分类，不需要启动服务。
 - `ios/run_ui_tests.sh`：全新模拟器 + 本机只读测试 daemon，真的点开历史会话、切模式/模型/effort。不发消息，不花钱。
+
+## 安全
+
+daemon 没有用户体系，持有 `CR_TOKEN` 就能在那台机器上批准命令、读写 `CR_WORKDIR`。
+令牌当密码对待；只通过 Tailscale 或局域网访问，不要把 8765 端口暴露到公网。
+API 凭据留在本机的 `~/.claude/settings.json`，不要写进本仓库。
+
+## 许可
+
+MIT，见 `LICENSE`。Claude Code、Claude Agent SDK 遵循 Anthropic 的条款。

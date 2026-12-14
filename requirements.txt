@@ -1,0 +1,4 @@
+claude-agent-sdk==0.2.190
+fastapi
+uvicorn[standard]
+psutil

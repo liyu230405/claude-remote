@@ -252,6 +252,9 @@ class Live:
         self.busy = False
         self.client: sdk.ClaudeSDKClient | None = None
         self.task: asyncio.Task | None = None
+        self.reader: asyncio.Task | None = None   # 常驻读消息的任务：一次提问之后 Claude 自己追加的输出也能收到
+        self.beat: asyncio.Task | None = None
+        self.turn_done = asyncio.Event()
         self.cost = 0.0
         self.tokens = {"input": 0, "output": 0, "cache_read": 0}
         self.reset_activity()
@@ -388,6 +391,53 @@ class Live:
             model=MODELS[self.model], effort=self.effort)
         self.client = sdk.ClaudeSDKClient(options=opts)
         await self.client.connect()
+        self.reader = asyncio.create_task(self._read_loop(self.client))
+
+    async def _read_loop(self, client):
+        """常驻读取 Claude 的所有输出，不在第一个 ResultMessage 就停。
+        后台命令/子任务完成后 Claude 会自己接着说话（新一轮），以前这些输出没人读，看板就只剩第一段。"""
+        try:
+            async for m in client.receive_messages():
+                if client is not self.client:
+                    return
+                # 空闲时收到模型输出 = Claude 自发开了新一轮，补上忙碌状态和心跳
+                if not self.busy and isinstance(m, (sdk.StreamEvent, sdk.AssistantMessage)):
+                    self.begin_turn()
+                await self.handle(m)
+            # 迭代器结束：Claude 进程退出了
+            if client is self.client:
+                self.client = None
+                if self.busy:
+                    await self.emit({"type": "error", "text": "Claude 进程已退出"})
+                    await self.end_turn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if client is self.client:
+                self.client = None
+                await self.emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
+                await self.end_turn()
+
+    def begin_turn(self):
+        self.busy = True
+        self.turn_done.clear()
+        self.reset_activity()
+        if self.beat:
+            self.beat.cancel()
+        self.beat = asyncio.create_task(self._heartbeat())
+        asyncio.create_task(broadcast({"type": "session_update", **self.summary()}))
+
+    async def end_turn(self):
+        if not self.busy:
+            return
+        self.busy = False
+        if self.beat:
+            self.beat.cancel()
+            self.beat = None
+        self.turn_done.set()
+        await broadcast({"type": "activity", "sid": self.sid, "phase": "idle"})
+        await self.emit({"type": "turn_end"})
+        await broadcast({"type": "session_update", **self.summary()})
 
     async def send(self, text: str):
         if self.busy:
@@ -395,33 +445,26 @@ class Live:
             return
         if self.title == "新会话":
             self.title = text.strip().splitlines()[0][:40] or "新会话"
-        self.busy = True
+        self.begin_turn()
         await self.emit({"type": "user", "text": text})
-        await broadcast({"type": "session_update", **self.summary()})
         self.task = asyncio.create_task(self._run(text))
 
     async def _run(self, text: str):
-        self.reset_activity()
-        beat = asyncio.create_task(self._heartbeat())
         try:
             if FAKE:
                 await fake_turn(self, text)
             else:
                 await self.ensure_client()
                 await self.client.query(text)
-                async for m in self.client.receive_response():
-                    await self.handle(m)
+                # 回合结束由 _read_loop 读到 ResultMessage 时 end_turn() 触发
+                await self.turn_done.wait()
         except asyncio.CancelledError:
             await self.emit({"type": "notice", "text": "已停止"})
         except Exception as e:
             await self.emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
             await self.close_client()
         finally:
-            beat.cancel()
-            self.busy = False
-            await broadcast({"type": "activity", "sid": self.sid, "phase": "idle"})
-            await self.emit({"type": "turn_end"})
-            await broadcast({"type": "session_update", **self.summary()})
+            await self.end_turn()
 
     async def handle(self, m):
         # 子 agent / 后台任务的输出同样说明"还活着"
@@ -463,7 +506,7 @@ class Live:
                 if isinstance(b, sdk.TextBlock) and b.text.strip():
                     await self.emit({"type": "assistant_text", "text": b.text})
                 elif isinstance(b, sdk.ThinkingBlock):
-                    await self.emit({"type": "thinking", "text": clip(b.thinking, 1500)})
+                    await self.emit({"type": "thinking", "text": b.thinking})
                 elif isinstance(b, sdk.ToolUseBlock):
                     self.running_tools[b.id] = (b.name, time.time())
                     await self.emit({"type": "tool_use", "id": b.id, "tool": b.name, "input": clip(b.input, 2000)})
@@ -490,6 +533,7 @@ class Live:
             await self.emit({"type": "result", "error": m.is_error, "turns": m.num_turns,
                              "cost": round(max(turn_cost, 0.0), 6), "duration_ms": m.duration_ms,
                              "text": clip(m.result or "", 500) if m.is_error else ""})
+            await self.end_turn()
 
     async def interrupt(self):
         for pid, info in list(pending_info.items()):
@@ -498,19 +542,34 @@ class Live:
         if self.client and self.busy:
             try:
                 await self.client.interrupt()
+                # 正常情况下 Claude 会回一个 ResultMessage 结束回合；5 秒内没结束就强制收尾
+                asyncio.create_task(self._force_end(5))
                 return
             except Exception:
                 pass
         if self.task and not self.task.done():
             self.task.cancel()
+        else:
+            await self.end_turn()
+
+    async def _force_end(self, delay: float):
+        await asyncio.sleep(delay)
+        if self.busy:
+            if self.task and not self.task.done():
+                self.task.cancel()
+            else:
+                await self.end_turn()
 
     async def close_client(self):
-        if self.client:
+        c, self.client = self.client, None
+        r, self.reader = self.reader, None
+        if r and r is not asyncio.current_task():
+            r.cancel()
+        if c:
             try:
-                await self.client.disconnect()
+                await c.disconnect()
             except Exception:
                 pass
-            self.client = None
 
 
 async def fake_turn(live: Live, text: str):
@@ -585,6 +644,8 @@ def history_events(sdk_id: str, sid: str) -> list[dict]:
             for b in content:
                 if b.get("type") == "text" and b.get("text", "").strip():
                     out.append({"sid": sid, "type": "assistant_text", "text": b["text"]})
+                elif b.get("type") == "thinking" and b.get("thinking", "").strip():
+                    out.append({"sid": sid, "type": "thinking", "text": b["thinking"]})
                 elif b.get("type") == "tool_use":
                     out.append({"sid": sid, "type": "tool_use", "id": b.get("id"), "tool": b.get("name"),
                                 "input": clip(b.get("input"), 2000)})
